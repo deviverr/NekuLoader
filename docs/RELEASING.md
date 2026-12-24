@@ -90,7 +90,7 @@ Do not call an artifact signed, notarized, or production-ready unless the corres
 
 ## Licensing checkpoint
 
-The owner selected a free proprietary alpha on 2026-11-10; see `LICENSE.txt`. Earlier no-license notes below describe historical status. Before public redistribution, review `THIRD_PARTY_NOTICES.md`, generate complete npm and Cargo license reports, audit the original icon and other assets, and preserve all obligations for runtime-downloaded helper binaries.
+The owner selected a free proprietary license on 2026-11-10 and extended it from the alphas to all official binaries on 2026-12-24; see `LICENSE.txt`. Earlier no-license notes below describe historical status. Before public redistribution, review `THIRD_PARTY_NOTICES.md`, generate complete npm and Cargo license reports, audit the original icon and other assets, and preserve all obligations for runtime-downloaded helper binaries.
 
 
 ## Local completion verification — 2026-11-04

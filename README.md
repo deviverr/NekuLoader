@@ -79,4 +79,4 @@ The 3.1 package discovers tools from the host `PATH`, common installation folder
 
 NekuLoader 3.2 is in beta. The Windows x64 installer is built and tested on Windows 11 and is not signed. The macOS (Apple silicon, notarized) and Debian 12 packages are still the earlier alphas. All of them are on [GitHub Releases](https://github.com/deviverr/NekuLoader/releases) with checksums. GitHub Actions is currently unavailable for this account, so packages are built and checked locally.
 
-NekuLoader is a free proprietary alpha: official binaries may be downloaded and used free of charge; source code and original asset rights remain reserved under `LICENSE.txt`. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) before redistributing source, assets, helper tools, or installers.
+NekuLoader is free proprietary software: official binaries may be downloaded and used free of charge; source code and original asset rights remain reserved under `LICENSE.txt`. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) before redistributing source, assets, helper tools, or installers.
