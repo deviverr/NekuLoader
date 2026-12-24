@@ -112,7 +112,7 @@ export default function App() {
           toast("Some downloads are paused. Open Downloads to continue them.");
         }
         if (api.isTauri() && result.tools.some((tool) => tool.required && !tool.installed)) {
-          setOverlay("settings");
+          // The Download screen underneath offers the installation.
           toast("Downloader components are missing.", "info");
         }
         if (result.settings.checkToolUpdates && api.isTauri()) {

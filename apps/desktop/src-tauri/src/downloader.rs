@@ -1,7 +1,8 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     env,
     ffi::OsString,
+    io::Write,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -32,6 +33,9 @@ use crate::{
     tooling::{self, Toolchain},
 };
 
+const SPOTDL_NOTE: &str =
+    "SpotDL will match the Spotify metadata to an audio source when the job starts.";
+
 pub async fn inspect_link(
     url: &str,
     app_data: &Path,
@@ -43,10 +47,22 @@ pub async fn inspect_link(
     }
 
     let toolchain = tooling::discover(app_data);
-    if matches!(detection.provider, Provider::Deezer | Provider::AppleMusic)
-        || (detection.provider == Provider::Spotify && toolchain.spotdl.is_none()) {
-        let catalog = resolver::fetch(&detection.normalized_url, &detection.provider).await?;
-        let warning = if toolchain.yt_dlp.is_none() || toolchain.ffmpeg.is_none() {
+    let uses_spotdl = detection.provider == Provider::Spotify && toolchain.spotdl.is_some();
+    let catalog = match detection.provider {
+        Provider::Deezer | Provider::AppleMusic | Provider::Spotify => {
+            match resolver::fetch(&detection.normalized_url, &detection.provider).await {
+                Ok(catalog) => Some(catalog),
+                // SpotDL has its own way to the names, so this is only cosmetic.
+                Err(_) if uses_spotdl => None,
+                Err(error) => return Err(error),
+            }
+        }
+        _ => None,
+    };
+    if let Some(catalog) = catalog {
+        let warning = if uses_spotdl && toolchain.ffmpeg.is_some() {
+            Some(SPOTDL_NOTE.into())
+        } else if toolchain.yt_dlp.is_none() || toolchain.ffmpeg.is_none() {
             Some("yt-dlp and FFmpeg are required. Open Settings → Components to finish setup.".into())
         } else {
             Some(format!(
@@ -76,18 +92,11 @@ pub async fn inspect_link(
     );
     if !uses_ytdlp || toolchain.yt_dlp.is_none() {
         let warning = match detection.provider {
-            Provider::Spotify if toolchain.spotdl.is_none() => Some(
-                "SpotDL is required for Spotify downloads. Install it, then refresh Settings → Components."
-                    .into(),
-            ),
             Provider::Spotify if toolchain.ffmpeg.is_none() => Some(
                 "FFmpeg is required for Spotify downloads. Open Settings → Components to finish setup."
                     .into(),
             ),
-            Provider::Spotify => Some(
-                "SpotDL will match the Spotify metadata to an audio source when the job starts."
-                    .into(),
-            ),
+            Provider::Spotify => Some(SPOTDL_NOTE.into()),
             _ if toolchain.yt_dlp.is_none() => Some(
                 "yt-dlp is not installed yet. Open Settings → Components to finish setup."
                     .into(),
@@ -347,12 +356,12 @@ async fn run_job_inner(
         attempt += 1;
         let (command, backend) =
             build_download_command(job, work, &job.request.provider, &tools, app_data, &settings)?;
-        let deliver = |file: PathBuf| {
-            let relative = file
-                .strip_prefix(work)
-                .map_err(|_| "yt-dlp reported a file outside its working folder".to_string())?;
-            let album_folder = relative.components().count() > 1;
-            staging::deliver(&file, &output_dir.join(relative), album_folder)
+        let named = job.clone();
+        let deliver = |report: Finished| {
+            let target = output_dir.join(final_name(&named, &report));
+            let placed = staging::deliver(&report.file, &target, collection, report.url().as_deref())?;
+            remember_delivered(app_data, &named.id, &report);
+            Ok(placed)
         };
         set_stage(job, database, app, JobStatus::Downloading, backend.running_stage())?;
         let mut item = (0_usize, 0_usize);
@@ -413,6 +422,90 @@ async fn run_job_inner(
     Err(friendly_error(&outcome.tail))
 }
 
+/// A finished track as yt-dlp described it with [`file_report`].
+struct Finished {
+    file: PathBuf,
+    info: Value,
+}
+
+impl Finished {
+    /// Only the name of the file counts. The rest of the path is known, and a
+    /// report must not be able to point anywhere else.
+    fn parse(work: &Path, report: &str) -> Option<Self> {
+        let info: Value = serde_json::from_str(report).ok()?;
+        let name = info.get("filepath")?.as_str()?.rsplit(['/', '\\']).next()?;
+        if name.is_empty() || name == ".." {
+            return None;
+        }
+        Some(Self { file: work.join(name), info })
+    }
+
+    fn text(&self, keys: &[&str]) -> Option<&str> {
+        keys.iter()
+            .filter_map(|key| self.info.get(key)?.as_str())
+            .find(|text| !text.trim().is_empty())
+    }
+
+    fn url(&self) -> Option<String> {
+        self.text(&["webpage_url"]).map(str::to_string)
+    }
+}
+
+/// Where a track belongs, relative to the output folder.
+fn final_name(job: &DownloadJob, report: &Finished) -> PathBuf {
+    let output = Path::new(&job.request.output_dir);
+    let title = report.text(&["title", "track"]).unwrap_or(&job.title);
+    let extension = report
+        .file
+        .extension()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| output_extension(&job.request.format).into());
+    if !is_collection(job) {
+        let name = readable_file_name(title, name_limit(output).min(120));
+        return format!("{name}.{extension}").into();
+    }
+    let album = report.text(&["playlist_title", "album"]).unwrap_or(&job.title);
+    let folder = PathBuf::from(readable_file_name(album, 60));
+    let number = ["playlist_index", "track_number"]
+        .iter()
+        .find_map(|key| report.info.get(key)?.as_u64())
+        .filter(|_| job.request.track_numbers);
+    let name = match number {
+        Some(number) => format!("{number:03} - {title}"),
+        None => title.to_string(),
+    };
+    let name = readable_file_name(&name, name_limit(&output.join(&folder)).min(86));
+    folder.join(format!("{name}.{extension}"))
+}
+
+/// Forbidden characters become their look-alikes, as yt-dlp itself does it, so
+/// that names stay readable and match what earlier versions wrote.
+fn readable_file_name(raw: &str, limit: usize) -> String {
+    let replaced: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' => '\u{29F8}',
+            '\\' => '\u{29F9}',
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' => {
+                char::from_u32(c as u32 + 0xFEE0).unwrap_or('_')
+            }
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    sanitize_file_name(&replaced, limit)
+}
+
+/// Whether a file of the right name is also the right recording, by the same
+/// tolerance the search uses. Unknown lengths do not count against it.
+fn has_length(file: &Path, expected: Option<u64>) -> bool {
+    let actual = tagging::read_tags(file).and_then(|tags| tags.duration_seconds);
+    match (actual, expected.filter(|seconds| *seconds > 0)) {
+        (Some(actual), Some(expected)) => actual.abs_diff(expected) <= 15,
+        _ => true,
+    }
+}
+
 fn remember_output(job: &mut DownloadJob, file: Option<&PathBuf>) {
     if job.output_path.is_none() {
         job.output_path = file.map(|path| path.to_string_lossy().into_owned());
@@ -451,30 +544,29 @@ struct StreamOutcome {
 /// Runs a downloader process, streaming stdout and stderr into the job log
 /// and handing stdout lines to `on_stdout`, which returns true when it changed
 /// the job. Paths of finished tracks are added to `files` as they arrive, so
-/// they are known even when the run is stopped; `deliver` moves each one to its
-/// place first. Database writes and events are throttled to [`FLUSH_INTERVAL`].
+/// they are known even when the run is stopped; `deliver` handles each one first. Database writes and events are throttled to [`FLUSH_INTERVAL`].
 #[allow(clippy::too_many_arguments)]
-async fn run_streaming<R: tauri::Runtime, D, F>(
+async fn run_streaming<R: tauri::Runtime, T, D, F>(
     mut command: Command,
     label: &str,
     job: &mut DownloadJob,
     database: &Database,
     app: &AppHandle<R>,
     token: &CancellationToken,
-    files: &mut Vec<PathBuf>,
+    files: &mut Vec<T>,
     deliver: D,
     mut on_stdout: F,
 ) -> Result<StreamOutcome, String>
 where
-    D: Fn(PathBuf) -> Result<PathBuf, String>,
+    D: Fn(Finished) -> Result<T, String>,
     F: FnMut(&mut DownloadJob, &str) -> bool,
 {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // yt-dlp reports finished files relative to the folder it runs in.
-    let base = command
+    let marker = file_marker(&job.id);
+    let work = command
         .as_std()
         .get_current_dir()
         .map(Path::to_path_buf)
@@ -513,8 +605,11 @@ where
                 while let Ok(Some((is_stderr, line))) =
                     timeout(Duration::from_secs(1), receiver.recv()).await
                 {
-                    if !is_stderr && let Some(path) = line.strip_prefix(FILE_MARKER) {
-                        files.push(deliver(base.join(path))?);
+                    if !is_stderr
+                        && let Some(report) = line.strip_prefix(&marker)
+                        && let Some(report) = Finished::parse(&work, report)
+                    {
+                        files.push(deliver(report)?);
                     }
                 }
                 return Err("Download stopped".into());
@@ -528,17 +623,21 @@ where
                 if !is_stderr && on_stdout(job, &line) {
                     dirty = true;
                 }
-                if !is_stderr && let Some(path) = line.strip_prefix(FILE_MARKER) {
-                    match deliver(base.join(path)) {
+                if !is_stderr && let Some(report) = line.strip_prefix(&marker) {
+                    let delivered = Finished::parse(&work, report)
+                        .ok_or_else(|| "The downloader did not say where it saved the track".to_string())
+                        .and_then(&deliver);
+                    match delivered {
                         Ok(file) => files.push(file),
                         Err(error) => {
                             terminate_tree(&mut child).await;
                             return Err(error);
                         }
                     }
+                    produced += 1;
+                    continue;
                 }
-                if line.starts_with(FILE_MARKER)
-                    || line.starts_with("[ExtractAudio] Destination:")
+                if line.starts_with("[ExtractAudio] Destination:")
                     || line.contains("has already been recorded in the archive")
                     || line.contains("has already been downloaded")
                     || line.contains("Downloaded \"")
@@ -671,6 +770,8 @@ async fn run_catalog_job(
     let mut missing = Vec::<String>::new();
     let mut last_failure = String::new();
     let name_limit = name_limit(&folder);
+    // Two different tracks of one list may carry the same name.
+    let mut used = HashSet::new();
 
     for (index, track) in catalog.tracks.iter().enumerate() {
         if token.is_cancelled() {
@@ -687,7 +788,8 @@ async fn run_catalog_job(
         job.stage = format!("Track {} of {total}: {}", index + 1, track.title);
         job.progress = index as f64 / total as f64 * 100.0;
         set_stage(job, database, app, JobStatus::Downloading, &job.stage.clone())?;
-        if target.is_file() {
+        if !used.contains(&target) && target.is_file() && has_length(&target, track.duration_seconds) {
+            used.insert(target.clone());
             remember_output(job, Some(&target));
             continue;
         }
@@ -695,7 +797,7 @@ async fn run_catalog_job(
         // Never silently relax a known catalog duration: an unrelated live
         // version or remix must not be tagged as the requested recording.
         let mut attempts = VecDeque::from([(track.duration_seconds.filter(|d| *d > 0), false)]);
-        let mut finished = Vec::new();
+        let mut finished = Vec::<Finished>::new();
         while let Some((duration, retried)) = attempts.pop_front() {
             let mut command = Command::new(&yt_dlp);
             command.env("PATH", &path_env);
@@ -750,7 +852,7 @@ async fn run_catalog_job(
             } else {
                 format!("ytsearch1:{}", track.search_query())
             };
-            command.args(["--progress", "--no-quiet", "--print", FILE_REPORT]);
+            command.args(["--progress", "--no-quiet", "--print", &file_report(&job.id)]);
             // Catalog names never reach yt-dlp: it would replace `$NAME`, `%NAME%`
             // and a leading `~` in them. The file gets its real name afterwards.
             command
@@ -772,7 +874,7 @@ async fn run_catalog_job(
                 true
             })
             .await?;
-            if finished.last().is_some_and(|file| file.is_file()) {
+            if finished.last().is_some_and(|report| report.file.is_file()) {
                 break;
             }
             finished.clear();
@@ -789,7 +891,7 @@ async fn run_catalog_job(
             }
         }
 
-        let Some(file) = finished.pop() else {
+        let Some(report) = finished.pop() else {
             missing.push(track.search_query());
             continue;
         };
@@ -809,15 +911,16 @@ async fn run_catalog_job(
                 },
                 track_number: (catalog.kind == MediaKind::Album).then_some(position),
             };
-            let path = file.clone();
+            let path = report.file.clone();
             if let Ok(Err(error)) =
                 tokio::task::spawn_blocking(move || tagging::write_catalog_tags(&path, &tags)).await
             {
                 log::warn!("Tagging a finished track failed: {error}");
             }
         }
-        let placed = staging::deliver(&file, &target, collection)?;
+        let placed = staging::deliver(&report.file, &target, collection, report.url().as_deref())?;
         remember_output(job, Some(&placed));
+        used.insert(target);
     }
 
     if missing.len() == total {
@@ -1066,15 +1169,6 @@ fn build_ytdlp_command(
         .as_deref()
         .ok_or_else(|| "FFmpeg is missing. Open Settings → Components.".to_string())?;
     let collection = is_collection(job);
-    let template = if collection {
-        if job.request.track_numbers {
-            "%(playlist_title,album).60s/%(playlist_index,track_number)03d - %(title,track).80s.%(ext)s"
-        } else {
-            "%(playlist_title,album).60s/%(title,track).80s.%(ext)s"
-        }
-    } else {
-        "%(title,track).120s.%(ext)s"
-    };
     let ffmpeg_dir = ffmpeg.parent().unwrap_or(Path::new("."));
 
     let mut command = Command::new(yt_dlp);
@@ -1100,11 +1194,11 @@ fn build_ytdlp_command(
     // Delivered tracks leave the working folder, so a resumed or retried job
     // needs this list to skip them. It is this job's own: a shared one kept
     // skipping tracks the user had since deleted.
-    let archive = delivered_list(app_data, &job.id);
-    if let Some(folder) = archive.parent() {
-        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-    }
-    command.arg("--download-archive").arg(archive);
+    // yt-dlp gets a copy, because it notes a track before the app has saved it.
+    let delivered = std::fs::read(delivered_list(app_data, &job.id)).unwrap_or_default();
+    std::fs::write(work.join("delivered.txt"), delivered)
+        .map_err(|error| format!("Cannot create a working folder in the output folder: {error}"))?;
+    command.args(["--download-archive", "delivered.txt"]);
     command.args([
         "-x",
         "--audio-format",
@@ -1129,7 +1223,7 @@ fn build_ytdlp_command(
         "--progress-template",
         PROGRESS_TEMPLATE,
     ]);
-    command.args(["--progress", "--no-quiet", "--print", FILE_REPORT]);
+    command.args(["--progress", "--no-quiet", "--print", &file_report(&job.id)]);
     if collection {
         command.args(["--yes-playlist", "--ignore-errors"]);
         // Album order survives in players even without numbered filenames,
@@ -1149,8 +1243,8 @@ fn build_ytdlp_command(
     // variables in an argument.
     command
         .current_dir(work)
-        .arg("-o")
-        .arg(template)
+        // Two tracks may share a title, so partial files go by their ID.
+        .args(["-o", "%(extractor_key)s-%(id).80s.%(ext)s"])
         .arg("--")
         .arg(&job.request.url);
     Ok(command)
@@ -1159,6 +1253,22 @@ fn build_ytdlp_command(
 fn delivered_list(app_data: &Path, job_id: &str) -> PathBuf {
     let id: String = job_id.chars().filter(char::is_ascii_alphanumeric).collect();
     app_data.join("delivered").join(format!("{id}.txt"))
+}
+
+/// Notes a saved track in the format of yt-dlp's download archive.
+fn remember_delivered(app_data: &Path, job_id: &str, report: &Finished) {
+    let (Some(extractor), Some(id)) = (report.text(&["extractor_key"]), report.text(&["id"])) else {
+        return;
+    };
+    let list = delivered_list(app_data, job_id);
+    let written = list
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&list))
+        .and_then(|mut file| writeln!(file, "{} {id}", extractor.to_lowercase()));
+    if let Err(error) = written {
+        log::warn!("Could not note a saved track: {error}");
+    }
 }
 
 /// Lets the job download everything again.
@@ -1395,8 +1505,18 @@ fn append_bounded_tail(tail: &mut Vec<u8>, chunk: &[u8], limit: usize) {
 /// not printed, so the printed line carries its own marker.
 const PROGRESS_MARKER: &str = "neku-progress|";
 /// Printed by yt-dlp with the final path once a track is completely done.
-const FILE_MARKER: &str = "neku-file|";
-const FILE_REPORT: &str = "after_move:neku-file|%(filepath)s";
+/// The job ID makes the marker unguessable: titles are printed too, and one
+/// with a line break in it could otherwise pose as a report.
+fn file_marker(job_id: &str) -> String {
+    format!("neku-file-{job_id}|")
+}
+
+fn file_report(job_id: &str) -> String {
+    format!(
+        "after_move:{}%(.{{id,extractor_key,webpage_url,title,track,playlist_title,album,playlist_index,track_number,filepath}})j",
+        file_marker(job_id)
+    )
+}
 /// The generic extractor would follow a redirect to any address, including
 /// ones inside the user's own network.
 const EXTRACTORS: [&str; 2] = ["--use-extractors", "all,-generic"];
@@ -1445,20 +1565,21 @@ mod tests {
         let root = std::env::temp_dir().join(format!("neku-fake-ytdlp-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let executable = root.join("fake yt-dlp");
-        std::fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' 'neku-progress|42.0%|1 MiB/s|00:03' 'neku-file|/music/test.mp3'\nprintf '%s\\n' 'ERROR: unavailable track' >&2\nexit 0\n").unwrap();
+        let mut job = sample_spotify_job();
+        let report = format!("{}{{\"filepath\":\"/music/test.mp3\"}}", super::file_marker(&job.id));
+        std::fs::write(&executable, format!("#!/bin/sh\nprintf '%s\\n' 'neku-progress|42.0%|1 MiB/s|00:03' '{report}'\nprintf '%s\\n' 'ERROR: unavailable track' >&2\nexit 0\n")).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         let db = super::Database::new(root.join("jobs.db")).unwrap();
-        let mut job = sample_spotify_job();
         let app = tauri::test::mock_app();
         let mut files = Vec::new();
         let outcome = super::run_streaming(super::Command::new(&executable), "fake yt-dlp", &mut job,
-            &db, app.handle(), &super::CancellationToken::new(), &mut files, Ok, |job, line| {
+            &db, app.handle(), &super::CancellationToken::new(), &mut files, |report| Ok(report.file), |job, line| {
                 if let Some((percent, _, _)) = super::parse_progress(line) { job.progress = percent; true } else { false }
             }).await.unwrap();
         assert!(outcome.success); // yt-dlp can exit 0 despite an unavailable entry.
         assert_eq!(outcome.errors, 1);
         assert_eq!(outcome.produced, 1);
-        assert_eq!(files, [std::path::PathBuf::from("/music/test.mp3")]);
+        assert_eq!(files, [std::path::PathBuf::from("test.mp3")]);
         assert_eq!(job.progress, 42.0);
         let saved = db.get_job(&job.id).unwrap().unwrap();
         assert!(saved.recent_log.iter().any(|line| line.contains("unavailable track")));
@@ -1581,20 +1702,47 @@ mod tests {
             js_runtime: None,
         };
         let settings = AppSettings::defaults("/home/neku");
-        let work = Path::new("/tmp/music/.nekuloader/x");
-        let app_data = std::env::temp_dir().join(format!("neku-args-{}", uuid::Uuid::new_v4()));
-        let command = build_ytdlp_command(&job, work, &tools, &app_data, &settings).unwrap();
+        let root = std::env::temp_dir().join(format!("neku-args-{}", uuid::Uuid::new_v4()));
+        let (work, app_data) = (root.join("work"), root.join("data"));
+        std::fs::create_dir_all(&work).unwrap();
+        let command = build_ytdlp_command(&job, &work, &tools, &app_data, &settings).unwrap();
         let args: Vec<String> = command
             .as_std()
             .get_args()
             .map(|value| value.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(command.as_std().get_current_dir(), Some(work));
+        assert_eq!(command.as_std().get_current_dir(), Some(work.as_path()));
         // It must not even know the music folder.
         assert!(!args.iter().any(|value| value.contains("/tmp/music")));
-        assert_eq!(args[args.len() - 3], "%(title,track).120s.%(ext)s");
-        std::fs::remove_dir_all(app_data).unwrap();
         assert_eq!(argument_value(&args, "--encoding"), Some("utf-8"));
+
+        // Only a track that was really saved is skipped next time.
+        let report = Finished::parse(&work, r#"{"filepath":"a.mp3","id":"abc","extractor_key":"Youtube"}"#).unwrap();
+        remember_delivered(&app_data, &job.id, &report);
+        build_ytdlp_command(&job, &work, &tools, &app_data, &settings).unwrap();
+        assert_eq!(std::fs::read_to_string(work.join("delivered.txt")).unwrap().trim(), "youtube abc");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reports_name_tracks_and_cannot_point_outside_the_working_folder() {
+        let work = Path::new("/music/.nekuloader/x");
+        let parse = |report: &str| Finished::parse(work, report);
+        assert_eq!(parse(r#"{"filepath":"C:\\Users\\Mine.mp3"}"#).unwrap().file, work.join("Mine.mp3"));
+        assert_eq!(parse(r#"{"filepath":"../../Mine.mp3"}"#).unwrap().file, work.join("Mine.mp3"));
+        assert!(parse(r#"{"filepath":".."}"#).is_none());
+        assert!(parse("Mine.mp3").is_none());
+
+        let mut job = sample_spotify_job();
+        job.request.output_dir = "/music".into();
+        job.request.media_kind = MediaKind::Track;
+        let report = parse(r#"{"filepath":"Youtube-1.mp3","title":"AC/DC: Кто там?","playlist_title":"..","playlist_index":7}"#).unwrap();
+        assert_eq!(final_name(&job, &report), Path::new("AC⧸DC： Кто там？.mp3"));
+        job.request.media_kind = MediaKind::Playlist;
+        job.request.track_numbers = true;
+        assert_eq!(final_name(&job, &report), Path::new("Untitled").join("007 - AC⧸DC： Кто там？.mp3"));
+        job.request.track_numbers = false;
+        assert_eq!(final_name(&job, &report), Path::new("Untitled").join("AC⧸DC： Кто там？.mp3"));
     }
 
     #[test]

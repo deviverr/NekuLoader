@@ -29,7 +29,7 @@ The Download screen and Settings → Components offer an explicit **Install requ
 
 The action installs or updates yt-dlp, recommended Deno, FFmpeg, and FFprobe in the app-data directory. It also attempts to install optional SpotDL where upstream publishes a managed build for the current platform; manual system installations are detected on other platforms. Each file is checked against the SHA-256 that GitHub publishes for it, downloaded to staging, and health-checked before promotion. An optional SpotDL failure does not block the required toolchain.
 
-On first run, missing required components open Settings with an actionable notice. Installation still requires a click; nothing is downloaded silently.
+On first run, the Download screen offers to install the missing components. Installation still requires a click; nothing is downloaded silently.
 
 The app can check GitHub for a newer version at startup (Settings → General) or on request (Settings → About). It only reports: you download and run the installer yourself. No updater or signing credential is embedded in the app. Component installation and updates remain independently integrity-checked and available from Settings.
 

@@ -43,7 +43,7 @@ Also verify:
 - the original NekuLoader icon appears correctly in each target package;
 - Settings can install/update required components on each operating system;
 - component installation is blocked while a download is active;
-- missing required components open Settings on first run without starting an automatic download;
+- missing required components are offered on the Download screen on first run, without starting an automatic download;
 - missing or mismatched SHA-256 asset metadata stops installation;
 - SpotDL installs on macOS arm64, Linux x86_64, and Windows x86_64, while unsupported targets clearly describe manual discovery;
 - an optional SpotDL failure does not prevent verified required components from becoming available;

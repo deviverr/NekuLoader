@@ -95,7 +95,7 @@ describe("shell", () => {
 });
 
 describe("components workflow", () => {
-  it("opens Components on first run when required tools are missing, without installing", async () => {
+  it("offers the component installation on the first screen, without starting it", async () => {
     vi.spyOn(api, "isTauri").mockReturnValue(true);
     vi.spyOn(api, "onJobUpdate").mockResolvedValue(() => undefined);
     vi.spyOn(api, "onJobLog").mockResolvedValue(() => undefined);
@@ -115,9 +115,8 @@ describe("components workflow", () => {
 
     render(<App />);
 
-    // Missing components open the Settings window unprompted.
-    expect(await screen.findByRole("dialog")).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Components" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Install required components" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(installer).not.toHaveBeenCalled();
   });
 

@@ -2,7 +2,7 @@
 //!
 //! Unfinished files never appear in the music folder under their final name.
 //! Each job works in `<output>/.nekuloader/<job>`, on the same drive as the
-//! output so that a finished track arrives with one atomic rename. Downloaders
+//! output so that a finished track normally arrives with one atomic rename. Downloaders
 //! only ever see this folder: yt-dlp takes a file with a matching name for its
 //! own earlier download and would convert and delete a song of the user's.
 
@@ -91,35 +91,37 @@ pub fn promote(folder: &Path, output_dir: &Path, tagged_only: bool) -> Result<Ve
         if !is_audio(&file) || is_intermediate(&file) || (tagged_only && !is_tagged(&file)) {
             continue;
         }
-        moved.push(place(&file, &output_dir.join(relative))?);
+        moved.push(place(&file, &output_dir.join(relative), None)?);
     }
     Ok(moved)
 }
 
 /// Moves one finished track to `target` and returns where it ended up. An
 /// existing file is never replaced: when it is the same recording it stays and
-/// the new copy is dropped, otherwise the new track gets a number.
-pub fn place(file: &Path, target: &Path) -> Result<PathBuf, String> {
+/// the new copy is dropped, otherwise the new track gets a number. `source` is
+/// the page the track came from, when known.
+pub fn place(file: &Path, target: &Path, source: Option<&str>) -> Result<PathBuf, String> {
     let failed = |error: std::io::Error| format!("Could not save {}: {error}", target.display());
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(failed)?;
     }
     let mut free = target.to_path_buf();
-    let mut number = 2;
-    while free.exists() {
-        if same_recording(file, &free) {
-            let _ = fs::remove_file(file);
-            return Ok(free);
-        }
-        let stem = target.file_stem().unwrap_or_default().to_string_lossy();
-        let extension = target.extension().unwrap_or_default().to_string_lossy();
-        free = target.with_file_name(format!("{stem} ({number}).{extension}"));
-        number += 1;
-    }
+    let mut number = 1;
     let mut attempt = 0;
     loop {
-        match fs::rename(file, &free) {
+        match move_new(file, &free) {
             Ok(()) => return Ok(free),
+            // Someone else's file, however recently it appeared.
+            Err(_) if free.exists() => {
+                if same_recording(file, &free, source) {
+                    let _ = fs::remove_file(file);
+                    return Ok(free);
+                }
+                number += 1;
+                let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+                let extension = target.extension().unwrap_or_default().to_string_lossy();
+                free = target.with_file_name(format!("{stem} ({number}).{extension}"));
+            }
             // Antivirus programs and indexers open new files for a moment.
             Err(_) if attempt < 10 => {
                 attempt += 1;
@@ -130,10 +132,54 @@ pub fn place(file: &Path, target: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// Moves a file, also to another drive, and fails when `target` exists.
+/// `fs::rename` would replace it.
+#[cfg(windows)]
+fn move_new(file: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_COPY_ALLOWED, MoveFileExW};
+
+    let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let path = std::path::absolute(path)?.into_os_string();
+        // The prefix switches the old limit of 260 characters off.
+        let long = path.len() >= 240 && !path.to_string_lossy().starts_with(r"\\");
+        let prefix = if long { r"\\?\" } else { "" };
+        Ok(prefix.encode_utf16().chain(path.encode_wide()).chain(Some(0)).collect())
+    };
+    let (file, target) = (wide(file)?, wide(target)?);
+    // SAFETY: both strings are zero-terminated and outlive the call.
+    if unsafe { MoveFileExW(file.as_ptr(), target.as_ptr(), MOVEFILE_COPY_ALLOWED) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_new(file: &Path, target: &Path) -> std::io::Result<()> {
+    if let Err(error) = fs::hard_link(file, target) {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+        // Another drive, or a file system without hard links.
+        let mut copy = fs::File::create_new(target)?;
+        let copied = fs::File::open(file).and_then(|mut file| std::io::copy(&mut file, &mut copy));
+        if let Err(error) = copied {
+            let _ = fs::remove_file(target);
+            return Err(error);
+        }
+    }
+    fs::remove_file(file)
+}
+
 /// Finishes the artwork of a track while it is still in the working folder and
 /// moves it into place. The kept thumbnail goes into WAV files, which yt-dlp
 /// cannot do, and becomes `cover.jpg` in an album folder that has none.
-pub fn deliver(file: &Path, target: &Path, album_folder: bool) -> Result<PathBuf, String> {
+pub fn deliver(
+    file: &Path,
+    target: &Path,
+    album_folder: bool,
+    source: Option<&str>,
+) -> Result<PathBuf, String> {
     let image = file.with_extension("jpg");
     if image.is_file()
         && file.extension().is_some_and(|extension| extension == "wav")
@@ -142,10 +188,10 @@ pub fn deliver(file: &Path, target: &Path, album_folder: bool) -> Result<PathBuf
     {
         log::warn!("Embedding artwork into a WAV file failed: {error}");
     }
-    let placed = place(file, target)?;
+    let placed = place(file, target, source)?;
     if image.is_file() {
         let cover = placed.with_file_name("cover.jpg");
-        if !album_folder || cover.exists() || fs::rename(&image, &cover).is_err() {
+        if !album_folder || move_new(&image, &cover).is_err() {
             let _ = fs::remove_file(&image);
         }
     }
@@ -154,10 +200,12 @@ pub fn deliver(file: &Path, target: &Path, album_folder: bool) -> Result<PathBuf
 
 /// yt-dlp notes the source page in the tags. Files without it count as the same
 /// when they carry the same name (the caller checked that) and length.
-fn same_recording(new: &Path, existing: &Path) -> bool {
-    let (left, right) = (crate::artwork::source_url(new), crate::artwork::source_url(existing));
-    if let (Some(left), Some(right)) = (left, right) {
-        return left == right;
+fn same_recording(new: &Path, existing: &Path, source: Option<&str>) -> bool {
+    let known = crate::artwork::source_urls(existing);
+    if let Some(source) = source
+        && !known.is_empty()
+    {
+        return known.iter().any(|url| url == source);
     }
     let length = |path| crate::tagging::read_tags(path).and_then(|tags| tags.duration_seconds);
     match (length(new), length(existing)) {
@@ -317,16 +365,34 @@ mod tests {
         let original = fs::read(&target).unwrap();
         let new = work.join("Intro.wav");
 
-        wav(&new, 3, Some("https://youtu.be/other"));
-        assert_eq!(place(&new, &target).unwrap(), music.join("Intro (2).wav"));
-        wav(&new, 3, Some("https://youtu.be/other"));
-        assert_eq!(place(&new, &target).unwrap(), music.join("Intro (2).wav"));
+        let other = Some("https://youtu.be/other");
+        wav(&new, 3, other);
+        assert_eq!(place(&new, &target, other).unwrap(), music.join("Intro (2).wav"));
+        let other = Some("https://youtu.be/other");
+        wav(&new, 3, other);
+        assert_eq!(place(&new, &target, other).unwrap(), music.join("Intro (2).wav"));
         assert!(!new.exists());
         // Without a source page the length decides.
         wav(&new, 60, None);
-        assert_eq!(place(&new, &target).unwrap(), music.join("Intro (3).wav"));
+        assert_eq!(place(&new, &target, None).unwrap(), music.join("Intro (3).wav"));
         assert_eq!(fs::read(&target).unwrap(), original);
         assert_eq!(fs::read_dir(&music).unwrap().count(), 4);
+        fs::remove_dir_all(music).unwrap();
+    }
+
+    #[test]
+    fn moving_never_replaces_a_file() {
+        let music = music_folder();
+        let (new, existing) = (music.join("new.mp3"), music.join("Песня.mp3"));
+        fs::write(&new, b"new").unwrap();
+        fs::write(&existing, b"mine").unwrap();
+        assert!(move_new(&new, &existing).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"mine");
+        let long = music.join("d".repeat(120)).join("e".repeat(120));
+        fs::create_dir_all(&long).unwrap();
+        move_new(&new, &long.join("Песня.mp3")).unwrap();
+        assert!(!new.exists());
+        assert_eq!(fs::read(long.join("Песня.mp3")).unwrap(), b"new");
         fs::remove_dir_all(music).unwrap();
     }
 
@@ -339,13 +405,13 @@ mod tests {
         for name in ["Song.mp3", "Song.jpg"] {
             fs::write(work.join(name), b"new").unwrap();
         }
-        deliver(&work.join("Song.mp3"), &music.join("Song.mp3"), false).unwrap();
+        deliver(&work.join("Song.mp3"), &music.join("Song.mp3"), false, None).unwrap();
         assert_eq!(fs::read(music.join("Song.jpg")).unwrap(), b"mine");
         assert!(!music.join("cover.jpg").exists());
         for name in ["Next.mp3", "Next.jpg"] {
             fs::write(work.join(name), b"new").unwrap();
         }
-        deliver(&work.join("Next.mp3"), &music.join("Album").join("Next.mp3"), true).unwrap();
+        deliver(&work.join("Next.mp3"), &music.join("Album").join("Next.mp3"), true, None).unwrap();
         assert!(music.join("Album").join("cover.jpg").is_file());
         fs::remove_dir_all(music).unwrap();
     }

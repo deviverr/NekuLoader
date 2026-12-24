@@ -207,7 +207,7 @@ function JobRow({
           <IconButton
             glyph="⌂"
             label={t("Show in folder")}
-            onClick={act(() => (job.outputPath ? api.reveal(job.outputPath) : api.openOutputFolder()))}
+            onClick={act(() => api.reveal(job.outputPath ?? job.request.outputDir))}
           />
         )}
         <IconButton

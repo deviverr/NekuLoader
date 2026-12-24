@@ -139,6 +139,14 @@ FunctionEnd
 
 Section
   SetShellVarContext current
+  ; Never mix with other files: a folder that is already there and is not ours
+  ; gets a folder of its own inside.
+  ${GetFileName} "$INSTDIR" $0
+  ${If} $0 != "${PRODUCT}"
+  ${AndIf} ${FileExists} "$INSTDIR\*.*"
+  ${AndIfNot} ${FileExists} "$INSTDIR\${EXE}"
+    StrCpy $INSTDIR "$INSTDIR\${PRODUCT}"
+  ${EndIf}
   !insertmacro WaitUntilClosed
   SetOutPath "$INSTDIR"
   File "/oname=${EXE}" "${EXECUTABLE}"

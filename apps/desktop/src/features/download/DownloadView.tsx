@@ -173,7 +173,8 @@ export function DownloadView({
       const request: DownloadRequest = {
         url: preview.url || detection?.normalizedUrl || url,
         title: preview.title,
-        artist: preview.artist,
+        // A stand-in text of the preview is not a name to keep.
+        artist: preview.artist === "Ready to resolve when queued" ? "" : preview.artist,
         provider,
         mediaKind: preview.mediaKind ?? detection?.mediaKind ?? "unknown",
         format,

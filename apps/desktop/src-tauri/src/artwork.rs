@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use lofty::{file::TaggedFileExt, probe::Probe, tag::ItemValue};
+use lofty::{file::TaggedFileExt, probe::Probe, tag::{ItemValue, TagItem}};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::process::Command;
@@ -28,12 +28,40 @@ pub struct ArtworkProgress {
 /// The source page yt-dlp wrote into the tags, if any.
 pub fn source_url(path: &Path) -> Option<String> {
     let tagged = Probe::open(path).ok()?.guess_file_type().ok()?.read().ok()?;
-    tagged.tags().iter().find_map(|tag| {
-        tag.items().find_map(|item| match item.value() {
-            ItemValue::Text(text) | ItemValue::Locator(text) => extract_source(text),
-            _ => None,
-        })
-    })
+    let texts = || tagged.tags().iter().flat_map(|tag| tag.items()).filter_map(text);
+    // A description may link to anything; the page has a field of its own.
+    texts()
+        .find_map(whole_source)
+        .or_else(|| texts().find_map(extract_source))
+}
+
+/// Every tag field that consists of nothing but the address of a track.
+pub fn source_urls(path: &Path) -> Vec<String> {
+    let tagged = Probe::open(path)
+        .ok()
+        .and_then(|probe| probe.guess_file_type().ok())
+        .and_then(|probe| probe.read().ok());
+    let Some(tagged) = tagged else {
+        return Vec::new();
+    };
+    tagged
+        .tags()
+        .iter()
+        .flat_map(|tag| tag.items())
+        .filter_map(text)
+        .filter_map(whole_source)
+        .collect()
+}
+
+fn text(item: &TagItem) -> Option<&str> {
+    match item.value() {
+        ItemValue::Text(text) | ItemValue::Locator(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn whole_source(text: &str) -> Option<String> {
+    extract_source(text).filter(|url| url == text.trim())
 }
 
 fn extract_source(text: &str) -> Option<String> {
@@ -149,6 +177,8 @@ mod tests {
             Some("https://youtu.be/xyz")
         );
         assert_eq!(extract_source("Music"), None);
+        assert!(whole_source("My label: https://soundcloud.com/label").is_none());
+        assert!(whole_source("https://soundcloud.com/label/song\n").is_some());
         assert_eq!(extract_source("https://evil.example/watch?v=1"), None);
     }
 
