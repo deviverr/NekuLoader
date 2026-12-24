@@ -1,19 +1,23 @@
 # Releasing NekuLoader 3.2
 
-NekuLoader 3.2 is currently an alpha. Releases should remain draft prereleases until every target artifact has been smoke-tested. Windows installers are currently unsigned. macOS signing/notarization is opt-in after the release owner has selected the Apple Developer team and configured fresh GitHub Actions secrets.
+NekuLoader 3.2 is in beta. A version is called stable only when every published package was installed and tried on its own system. Windows installers are currently unsigned. macOS signing/notarization is opt-in after the release owner has selected the Apple Developer team and configured fresh GitHub Actions secrets.
 
-## What the current workflow does
+## What the workflow does
 
-`.github/workflows/release-3.2.yml` runs only for `v3.2.0-alpha.*` tags. Its platform matrix requests:
+`.github/workflows/release.yml` runs for `v3.2` and later tags. The `build` jobs have read-only access to the repository and produce:
 
-| Runner | Requested bundles |
+| Runner | Bundles |
 | --- | --- |
 | macOS 14 (Apple silicon) | `.app` and `.dmg` |
 | macOS 15 Intel | `.app` and `.dmg` |
-| Ubuntu 22.04 | AppImage, `.deb`, and `.rpm` |
-| Windows 2022 | NSIS and `.msi` |
+| Ubuntu 22.04 | `.deb` and `.rpm` |
+| Windows 2022 | NSIS |
 
-The Tauri action creates a draft prerelease. It does not request updater metadata or consume repository signing secrets. `createUpdaterArtifacts` is disabled, the updater plugin is not included, and application updates are manual links to GitHub Releases.
+`draft-release`, the only job that may write, then creates a draft release with the packages, the licence files, `SHA256SUMS.txt` and the notes from `docs/releases/<tag>.md` (which must exist). Tags with a suffix such as `-beta.1` become pre-releases. A person checks the draft and publishes it.
+
+An AppImage is not built because it would redistribute LGPL system libraries without their notices. An MSI is not built because it does not accept versions such as `3.2.0-beta.1`.
+
+`createUpdaterArtifacts` is disabled and the updater plugin is not included. The app reports new GitHub releases, and people install them themselves.
 
 The workflow uses Apple Developer ID signing/notarization only when the `APPLE_SIGNING_ENABLED` repository variable is `true`. It does not use Windows Authenticode. Do not add signing keys, certificates, or passwords from a chat transcript. Any future signing policy requires the release owner's explicit approval and a fresh credential delivered through a dedicated secrets channel.
 
@@ -26,6 +30,7 @@ npm ci
 npm run check
 npm run build
 cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
 ```
 
 Also verify:
@@ -40,7 +45,9 @@ Also verify:
 - missing or mismatched SHA-256 asset metadata stops installation;
 - SpotDL installs on macOS arm64, Linux x86_64, and Windows x86_64, while unsupported targets clearly describe manual discovery;
 - an optional SpotDL failure does not prevent verified required components from becoming available;
-- Settings links to GitHub Releases for manual application updates;
+- Settings → About finds a newer GitHub release and opens its page;
+- closing the app during a download leaves no helper program running, and the job can be resumed;
+- cancelling or failing a download leaves the other files in the output folder alone;
 - a clean machine can download an accessible YouTube, YouTube Music, and SoundCloud test item;
 - a Spotify test link starts the SpotDL metadata-matching path on a supported test target, and ALAC is rejected before queueing;
 - playlist naming, metadata, artwork, resume, cancel, and persistent queue behavior are exercised;
@@ -51,7 +58,7 @@ Only use test media that the release team owns or is authorized to download.
 
 ## Honest release notes
 
-Every 3.2 alpha release should state these limits unless implementation has changed and tests prove otherwise:
+Every 3.2 pre-release should state these limits unless implementation has changed and tests prove otherwise:
 
 - Direct download is implemented for accessible YouTube, YouTube Music, and SoundCloud links through yt-dlp.
 - Spotify download uses metadata matching (SpotDL, with public-catalog fallback for tracks/albums); the matched audio source and quality can differ from Spotify's catalog stream, and ALAC output is not supported by this path.

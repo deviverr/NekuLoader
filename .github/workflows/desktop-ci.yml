@@ -22,8 +22,8 @@ jobs:
       run:
         working-directory: apps/desktop
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
           cache: npm
@@ -42,15 +42,15 @@ jobs:
           - os: macos-15-intel
             bundles: app,dmg
           - os: windows-2022
-            bundles: nsis,msi
+            bundles: nsis
           - os: ubuntu-22.04
-            bundles: appimage,deb,rpm
+            bundles: deb,rpm
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: apps/desktop
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: >-
@@ -59,7 +59,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
           toolchain: 1.95.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+          components: clippy
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
           cache: npm
@@ -68,6 +69,8 @@ jobs:
         run: npm ci && npm run build
       - name: Test Rust backend
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Lint Rust backend
+        run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
       - name: Build candidate installers
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')
         env:
@@ -76,7 +79,7 @@ jobs:
         run: npm run tauri build -- --bundles ${{ matrix.bundles }} -- --locked
       - name: Keep candidate installers
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: NekuLoader-${{ matrix.os }}
           if-no-files-found: error
@@ -84,7 +87,5 @@ jobs:
           path: |
             apps/desktop/src-tauri/target/release/bundle/**/*.dmg
             apps/desktop/src-tauri/target/release/bundle/**/*.exe
-            apps/desktop/src-tauri/target/release/bundle/**/*.msi
-            apps/desktop/src-tauri/target/release/bundle/**/*.AppImage
             apps/desktop/src-tauri/target/release/bundle/**/*.deb
             apps/desktop/src-tauri/target/release/bundle/**/*.rpm
