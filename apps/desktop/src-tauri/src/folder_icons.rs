@@ -26,7 +26,7 @@ pub async fn update(root: &std::path::Path, ffmpeg: &std::path::Path) -> Result<
         if !result.status.success() { continue; }
         fs::write(&ini, explorer_ini()).map_err(|e| e.to_string())?;
         for (args, path) in [(["+s", "+h"], ini), (["+h", "+h"], icon), (["+s", "+s"], folder)] {
-            let status = Command::new("attrib.exe").args(args).arg(path)
+            let status = Command::new(crate::process::system32().join("attrib.exe")).args(args).arg(path)
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
                 .creation_flags(0x08000000).kill_on_drop(true)
                 .status().await.map_err(|e| e.to_string())?;

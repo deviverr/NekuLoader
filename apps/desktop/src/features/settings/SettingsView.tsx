@@ -1,10 +1,9 @@
-import { useEffect, useState } from "react";
-import { Notice, Panel } from "../../components";
+import { useEffect, useRef, useState } from "react";
 import * as api from "../../lib/api";
 import { errorMessage } from "../../lib/formats";
-import { playSound } from "../../lib/sound";
 import { useT } from "../../lib/i18n";
-import type { AppSettings, CustomThemeColors, ToolInfo } from "../../types";
+import type { AppUpdate } from "../../lib/update";
+import type { AppSettings, CustomThemeColors, InstallState, ToolInfo } from "../../types";
 import { AppearanceTab } from "./tabs/AppearanceTab";
 import { ComponentsTab } from "./tabs/ComponentsTab";
 import { GeneralTab } from "./tabs/GeneralTab";
@@ -29,6 +28,10 @@ export function SettingsView({
   version,
   isWindows,
   activeDownloads,
+  install,
+  onInstall,
+  update,
+  onUpdate,
   onSettings,
   onTools,
   onCustomThemes,
@@ -41,6 +44,10 @@ export function SettingsView({
   version: string;
   isWindows: boolean;
   activeDownloads: number;
+  install: InstallState;
+  onInstall: () => void;
+  update?: AppUpdate;
+  onUpdate: (update?: AppUpdate) => void;
   onSettings: (value: AppSettings) => void;
   onTools: (value: ToolInfo[]) => void;
   onCustomThemes: (value: CustomThemeColors[]) => void;
@@ -51,46 +58,54 @@ export function SettingsView({
   const t = useT();
   const [tab, setTab] = useState<Tab>(() => tools.some((tool) => tool.required && !tool.installed) ? "components" : "general");
   const [draft, setDraft] = useState(settings);
-  const [dirty, setDirty] = useState(false);
+  const latest = useRef(settings);
+  const timer = useRef<number>(undefined);
 
   useEffect(() => {
+    // Edits that are not saved yet win over what an earlier save returned.
+    if (timer.current !== undefined) return;
+    latest.current = settings;
     setDraft(settings);
-    setDirty(false);
   }, [settings]);
 
-  function edit(patch: Partial<AppSettings>) {
-    setDraft((current) => ({ ...current, ...patch }));
-    setDirty(true);
-  }
-
-  /**
-   * Appearance changes apply immediately so the user can see them, which means
-   * they bypass the draft and save straight away.
-   */
-  async function applyNow(patch: Partial<AppSettings>) {
-    const next = { ...draft, ...patch };
-    setDraft(next);
+  async function save() {
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
     try {
-      onSettings(await api.saveSettings(next));
-      setDirty(false);
+      onSettings(await api.saveSettings(latest.current));
       return true;
     } catch (error) {
-      setDirty(true);
       toast(errorMessage(error), "error");
       return false;
     }
   }
+  const saveLatest = useRef(save);
+  saveLatest.current = save;
 
-  async function save() {
-    try {
-      const saved = await api.saveSettings(draft);
-      onSettings(saved);
-      setDirty(false);
-      playSound("saved", saved.soundEnabled, saved.soundVolume);
-      toast(t("ui.0"), "success");
-    } catch (error) {
-      toast(errorMessage(error), "error");
-    }
+  // Closing the window right after a change must not lose it.
+  useEffect(
+    () => () => {
+      if (timer.current !== undefined) void saveLatest.current();
+    },
+    [],
+  );
+
+  function change(patch: Partial<AppSettings>) {
+    latest.current = { ...latest.current, ...patch };
+    setDraft(latest.current);
+  }
+
+  /** Saves shortly after the last change, so that a slider writes once. */
+  function edit(patch: Partial<AppSettings>) {
+    change(patch);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => void saveLatest.current(), 350);
+  }
+
+  /** Saves at once, for changes the user should see immediately. */
+  async function applyNow(patch: Partial<AppSettings>) {
+    change(patch);
+    return save();
   }
 
   return (
@@ -138,29 +153,18 @@ export function SettingsView({
       )}
       {tab === "components" && (
         <ComponentsTab
-          draft={draft}
-          onEdit={edit}
           tools={tools}
+          install={install}
+          onInstall={onInstall}
           onTools={onTools}
           activeDownloads={activeDownloads}
           toast={toast}
         />
       )}
-      {tab === "about" && <AboutTab version={version} />}
+      {tab === "about" && <AboutTab version={version} update={update} onUpdate={onUpdate} />}
 
-      {dirty && (
-        <Panel>
-          <div className="settings-save">
-            <Notice tone="info">{t("ui.1")} </Notice>
-            <button
-              type="button"
-              className="button button--primary"
-              onClick={() => void save()}
-            >
-              {t("ui.2")}{" "}
-            </button>
-          </div>
-        </Panel>
+      {(tab === "general" || tab === "appearance") && (
+        <p className="muted setting__note">{t("Changes are saved automatically.")}</p>
       )}
     </div>
   );

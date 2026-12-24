@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { useT } from "../lib/i18n";
 
 export interface Slide {
   id: string;
@@ -23,6 +24,7 @@ export function Slides({
   index: number;
   onIndex: (index: number) => void;
 }) {
+  const t = useT();
   const dragStart = useRef<{ x: number; moved: boolean } | null>(null);
 
   useEffect(() => {
@@ -30,6 +32,8 @@ export function Slides({
       // Never steal arrows from a field the user is typing or seeking in.
       const target = event.target as HTMLElement | null;
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+      // A window on top owns the keyboard.
+      if (document.querySelector('[role="dialog"]')) return;
       if (event.key === "ArrowRight") onIndex(Math.min(index + 1, slides.length - 1));
       if (event.key === "ArrowLeft") onIndex(Math.max(index - 1, 0));
     };
@@ -76,7 +80,7 @@ export function Slides({
         </div>
       </div>
 
-      <div className="slides__dots" role="tablist" aria-label="Screens">
+      <div className="slides__dots" role="tablist" aria-label={t("Screens")}>
         {slides.map((slide, position) => (
           <button
             key={slide.id}

@@ -4,9 +4,10 @@ import { Empty, Panel, SectionHeading } from "../../components";
 import * as api from "../../lib/api";
 import type { HistoryEntry } from "../../types";
 
-export function HistoryView({ history }: { history: HistoryEntry[] }) {
+export function HistoryView({ history, onClear }: { history: HistoryEntry[]; onClear: () => void }) {
   const t = useT();
   const [query, setQuery] = useState("");
+  const [confirming, setConfirming] = useState(false);
 
   const visible = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase();
@@ -44,6 +45,22 @@ export function HistoryView({ history }: { history: HistoryEntry[] }) {
             </div>
           }
         />
+
+        {history.length > 0 && (
+          <div className="setting-actions">
+            <button
+              type="button"
+              className="button"
+              onBlur={() => setConfirming(false)}
+              onClick={() => {
+                if (confirming) onClear();
+                setConfirming(!confirming);
+              }}
+            >
+              {confirming ? t("Click again to clear") : t("Clear history")}
+            </button>
+          </div>
+        )}
 
         {visible.length === 0 ? (
           <Empty

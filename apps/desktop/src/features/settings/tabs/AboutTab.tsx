@@ -1,11 +1,38 @@
 import { useT } from "../../../lib/i18n";
 import { AsciiArt } from "../../../ascii/AsciiArt";
 import { wordmarkFrames } from "../../../ascii/frames/wordmark";
-import { Panel, SectionHeading } from "../../../components";
+import { useState } from "react";
+import { Notice, Panel, SectionHeading } from "../../../components";
 import * as api from "../../../lib/api";
+import { findUpdate, type AppUpdate } from "../../../lib/update";
 
-export function AboutTab({ version }: { version: string }) {
+export function AboutTab({
+  version,
+  update,
+  onUpdate,
+}: {
+  version: string;
+  update?: AppUpdate;
+  onUpdate: (update?: AppUpdate) => void;
+}) {
   const t = useT();
+  const [checking, setChecking] = useState(false);
+  const [note, setNote] = useState("");
+
+  async function check() {
+    setChecking(true);
+    setNote("");
+    try {
+      const found = await findUpdate(version);
+      onUpdate(found);
+      if (!found) setNote("You have the latest version.");
+    } catch {
+      setNote("Could not check for updates.");
+    } finally {
+      setChecking(false);
+    }
+  }
+
   return (
     <div className="view-stack">
       <Panel>
@@ -23,14 +50,21 @@ export function AboutTab({ version }: { version: string }) {
       <Panel>
         <SectionHeading eyebrow={t("ui.6")} title={t("ui.7")} />
         <p className="muted setting__note">{t("ui.8")} </p>
-        <a
-          className="button"
-          href={api.releasesUrl}
-          target="_blank"
-          rel="noreferrer"
-        >
-          {t("ui.9")}{" "}
-        </a>
+        <div className="setting-actions">
+          {update ? (
+            <button type="button" className="button button--primary" onClick={() => void api.openLink(update.url)}>
+              {t("Download NekuLoader {0}", update.version)}
+            </button>
+          ) : (
+            <button type="button" className="button" disabled={checking} onClick={() => void check()}>
+              {checking ? t("ui.48") : t("Check for updates")}
+            </button>
+          )}
+          <button type="button" className="button" onClick={() => void api.openLink(api.releasesUrl)}>
+            {t("ui.9")}
+          </button>
+        </div>
+        {note && <Notice tone="info">{t(note)}</Notice>}
       </Panel>
 
       <Panel>

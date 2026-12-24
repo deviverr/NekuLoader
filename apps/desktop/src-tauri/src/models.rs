@@ -130,19 +130,14 @@ pub struct DownloadJob {
 
 /// How Deezer and Apple Music links are re-searched against a downloadable
 /// source, mirroring legacy 3.1's "Parse:" combo.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ParseMode {
     /// Try Spotify first, fall back to YouTube Music (legacy "dual").
+    #[default]
     Automatic,
     SpotifyMetadata,
     YouTubeMusicSearch,
-}
-
-impl Default for ParseMode {
-    fn default() -> Self {
-        Self::Automatic
-    }
 }
 
 fn default_theme_mode() -> String {
@@ -155,7 +150,8 @@ fn default_star_angle() -> f64 {
 }
 
 fn default_cookie_browser() -> String {
-    "chrome".into()
+    // Chromium browsers on Windows keep their cookies from other programs.
+    if cfg!(windows) { "firefox" } else { "chrome" }.into()
 }
 
 fn default_log_text_color() -> String {
@@ -326,18 +322,13 @@ fn default_star_alpha() -> f64 {
     0.47
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum RepeatMode {
+    #[default]
     Off,
     One,
     All,
-}
-
-impl Default for RepeatMode {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 /// Persisted player state so the app resumes its queue and position on restart.
@@ -387,6 +378,15 @@ pub struct ToolInfo {
     pub path: Option<String>,
     pub version: Option<String>,
     pub status: String,
+}
+
+/// How far a component download is, for Settings → Components.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolProgress {
+    pub file: String,
+    pub downloaded: u64,
+    pub total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -453,6 +453,13 @@ pub struct BootstrapResponse {
     /// album folder icon setting on other platforms.
     #[serde(default)]
     pub is_windows: bool,
+    /// True until settings are saved once; the interface then picks the
+    /// system language instead of English.
+    #[serde(default)]
+    pub first_run: bool,
+    /// Components are still being installed (the window was reloaded).
+    #[serde(default)]
+    pub installing: bool,
     #[serde(default)]
     pub playback: PlaybackState,
     #[serde(default)]

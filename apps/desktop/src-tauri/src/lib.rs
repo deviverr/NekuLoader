@@ -5,9 +5,11 @@ mod downloader;
 mod library;
 mod models;
 mod playback;
+mod process;
 mod provider;
 mod resolver;
 mod share;
+mod staging;
 mod storage;
 mod tagging;
 mod tooling;
@@ -17,18 +19,22 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use chrono::Utc;
 use models::{
     AndroidDevice, AppSettings, BootstrapResponse, CustomThemeColors, DownloadJob,
-    DownloadRequest, JobEvent, JobStatus, LibraryTrack, MediaPreview, PlaybackState,
+    DownloadRequest, HistoryEntry, JobEvent, JobStatus, LibraryTrack, MediaPreview, PlaybackState,
     SourceDetection, ToolInfo,
 };
 use share::{ShareInfo, ShareManager};
 use storage::Database;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -36,6 +42,9 @@ use uuid::Uuid;
 /// Raw downloader output retained per job for the queue terminal panel. Capped
 /// so a chatty subprocess cannot grow memory without bound.
 pub const MAX_JOB_LOG_LINES: usize = 2_000;
+
+/// Stage of a job that was added to the queue but not started.
+pub const STAGE_READY: &str = "Ready to start";
 
 #[derive(Clone)]
 struct JobControl {
@@ -51,12 +60,16 @@ struct AppState {
     pending: Arc<Mutex<VecDeque<String>>>,
     share: Arc<ShareManager>,
     legacy_imported: bool,
+    /// The system's music folder, which people do move to another drive.
+    music_dir: PathBuf,
+    /// Nothing may start while the downloader programs are being replaced.
+    installing: Arc<AtomicBool>,
 }
 
 impl AppState {
     fn settings(&self) -> Result<AppSettings, String> {
         self.database
-            .load_settings(AppSettings::defaults(&home_directory()))
+            .load_settings(default_settings(&self.music_dir))
     }
 
     fn artwork_cache(&self) -> PathBuf {
@@ -66,8 +79,12 @@ impl AppState {
 
 #[tauri::command]
 async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapResponse, String> {
-    let home = home_directory();
-    let settings = state.database.load_settings(AppSettings::defaults(&home))?;
+    let first_run = !state.database.has_settings()?;
+    let settings = state.settings()?;
+    if first_run {
+        // Otherwise the library reports a missing folder before the first use.
+        let _ = std::fs::create_dir_all(&settings.output_dir);
+    }
     Ok(BootstrapResponse {
         settings,
         jobs: state.database.list_jobs()?,
@@ -76,6 +93,8 @@ async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapResponse, Stri
         legacy_imported: state.legacy_imported,
         version: env!("CARGO_PKG_VERSION").into(),
         is_windows: cfg!(windows),
+        first_run,
+        installing: state.installing.load(Ordering::SeqCst),
         playback: state.database.load_playback_state()?,
         custom_themes: state.database.list_custom_themes()?,
     })
@@ -116,7 +135,7 @@ async fn refresh_tools(state: State<'_, AppState>) -> Result<Vec<ToolInfo>, Stri
 ///
 /// The download folder is always included; the rest are opt-in so a first run
 /// never sweeps the whole home directory without being asked.
-fn music_roots(settings: &AppSettings) -> Vec<PathBuf> {
+fn music_roots(state: &AppState, settings: &AppSettings) -> Vec<PathBuf> {
     let home = home_directory();
     let mut roots = vec![PathBuf::from(&settings.output_dir)];
 
@@ -125,7 +144,7 @@ fn music_roots(settings: &AppSettings) -> Vec<PathBuf> {
     }
 
     if settings.scan_system_music {
-        roots.push(PathBuf::from(&home).join("Music"));
+        roots.push(state.music_dir.clone());
     }
 
     if settings.scan_everything {
@@ -141,7 +160,7 @@ fn music_roots(settings: &AppSettings) -> Vec<PathBuf> {
 #[tauri::command]
 async fn scan_library(state: State<'_, AppState>) -> Result<Vec<LibraryTrack>, String> {
     let settings = state.settings()?;
-    let roots = music_roots(&settings);
+    let roots = music_roots(&state, &settings);
     if roots.is_empty() {
         return Err(format!(
             "The music folder {} is not available. Connect the drive, or choose another folder in Settings.",
@@ -154,16 +173,37 @@ async fn scan_library(state: State<'_, AppState>) -> Result<Vec<LibraryTrack>, S
 }
 
 #[tauri::command]
-async fn install_components(state: State<'_, AppState>) -> Result<Vec<ToolInfo>, String> {
-    // Hold the scheduling lock for the entire promotion, so a new job cannot
-    // start between the idle check and replacing its downloader executable.
-    let controls = state.controls.lock().await;
-    if !controls.is_empty() {
-        return Err("Pause active downloads before updating components".into());
+async fn install_components(app: AppHandle) -> Result<Vec<ToolInfo>, String> {
+    let state = app.state::<AppState>();
+    {
+        // Under the scheduling lock, so a job cannot start between the idle
+        // check and the flag that keeps new jobs waiting.
+        let controls = state.controls.lock().await;
+        if !controls.is_empty() {
+            return Err("Pause active downloads before updating components".into());
+        }
+        if state.installing.swap(true, Ordering::SeqCst) {
+            return Err("Components are already being installed".into());
+        }
     }
-    let result = tooling::install_or_update(&state.app_data).await;
-    drop(controls);
-    result
+    // Runs as its own task so that it finishes, and the flag is reset, even if
+    // the window that asked for it is reloaded.
+    let app_data = state.app_data.clone();
+    let worker = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let events = worker.clone();
+        let result = tooling::install_or_update(&app_data, &move |progress| {
+            let _ = events.emit("tools:progress", progress);
+        })
+        .await;
+        let state = worker.state::<AppState>();
+        state.installing.store(false, Ordering::SeqCst);
+        let _ = worker.emit("tools:finished", result.as_ref().err());
+        pump_queue(worker.clone()).await;
+        result
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -186,12 +226,12 @@ fn queue_download(
         progress: 0.0,
         speed: String::new(),
         eta: String::new(),
-        stage: "Waiting".into(),
+        stage: STAGE_READY.into(),
         error: None,
         created_at: now,
         updated_at: now,
         recent_log: Vec::new(),
-            unavailable_tracks: 0,
+        unavailable_tracks: 0,
     };
     state.database.save_job(&job)?;
     Ok(job)
@@ -221,7 +261,7 @@ fn resolve_playable_url(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let roots = music_roots(&state.settings()?);
+    let roots = music_roots(&state, &state.settings()?);
     let resolved = playback::authorize_path(&PathBuf::from(path), &roots)?;
     // The static asset scope only covers $HOME and app data; music on an
     // external drive (/Volumes, D:\) is admitted file by file once
@@ -244,7 +284,7 @@ async fn get_track_artwork(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    let roots = music_roots(&state.settings()?);
+    let roots = music_roots(&state, &state.settings()?);
     let track = playback::authorize_path(&PathBuf::from(path), &roots)?;
     let cache = state.artwork_cache();
     let cached = tokio::task::spawn_blocking(move || tagging::cache_artwork(&track, &cache))
@@ -311,12 +351,18 @@ async fn launch_or_wait(app: AppHandle, job_id: String) -> Result<(), String> {
     job.eta.clear();
     job.updated_at = Utc::now();
 
-    if controls.len() >= concurrency_limit(&state)? {
+    let installing = state.installing.load(Ordering::SeqCst);
+    if installing || controls.len() >= concurrency_limit(&state)? {
         let mut pending = state.pending.lock().await;
         if !pending.contains(&job_id) {
             pending.push_back(job_id.clone());
         }
-        job.stage = "Waiting for a free slot".into();
+        job.stage = if installing {
+            "Waiting for the component installation"
+        } else {
+            "Waiting for a free slot"
+        }
+        .into();
         state.database.save_job(&job)?;
         emit_job(&app, &job);
         return Ok(());
@@ -358,6 +404,9 @@ fn pump_queue(app: AppHandle) -> Pin<Box<dyn Future<Output = ()> + Send>> {
             let next = {
                 let state = app.state::<AppState>();
                 let Ok(limit) = concurrency_limit(&state) else { return };
+                if state.installing.load(Ordering::SeqCst) {
+                    return;
+                }
                 if state.controls.lock().await.len() >= limit {
                     return;
                 }
@@ -430,10 +479,30 @@ async fn cancel_job(
     Ok(())
 }
 
+/// Takes a finished or stopped job off the list. Downloaded music stays.
+#[tauri::command(rename_all = "camelCase")]
+async fn remove_job(job_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let controls = state.controls.lock().await;
+    if controls.contains_key(&job_id) {
+        return Err("Cancel this download before removing it".into());
+    }
+    remove_pending(&state, &job_id).await;
+    if let Some(job) = state.database.get_job(&job_id)? {
+        staging::discard(&staging::folder(&PathBuf::from(&job.request.output_dir), &job.id));
+    }
+    state.database.delete_job(&job_id)
+}
+
+#[tauri::command]
+fn clear_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntry>, String> {
+    state.database.clear_history()?;
+    state.database.list_history()
+}
+
 // --- devices ----------------------------------------------------------------
 
 fn authorize_files(state: &AppState, files: &[String]) -> Result<Vec<PathBuf>, String> {
-    let roots = music_roots(&state.settings()?);
+    let roots = music_roots(state, &state.settings()?);
     files
         .iter()
         .map(|file| playback::authorize_path(&PathBuf::from(file), &roots))
@@ -540,9 +609,35 @@ fn validate_request(request: &DownloadRequest) -> Result<(), String> {
 }
 
 fn home_directory() -> String {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
+    // Some Windows programs set HOME to a folder of their own.
+    let (first, second) = if cfg!(windows) { ("USERPROFILE", "HOME") } else { ("HOME", "USERPROFILE") };
+    std::env::var(first)
+        .or_else(|_| std::env::var(second))
         .unwrap_or_else(|_| ".".into())
+}
+
+fn default_settings(music_dir: &std::path::Path) -> AppSettings {
+    let mut settings = AppSettings::defaults(&home_directory());
+    settings.output_dir = music_dir.join("Downloads").to_string_lossy().into_owned();
+    settings
+}
+
+/// Stops running downloads as if the user had paused them, so that closing the
+/// app leaves no helper program behind and every job can be resumed.
+async fn pause_everything(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.pending.lock().await.clear();
+    for control in state.controls.lock().await.values() {
+        *control.paused.lock().await = true;
+        control.token.cancel();
+    }
+    state.share.stop().await;
+    for _ in 0..50 {
+        if state.controls.lock().await.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -550,6 +645,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
             }
@@ -566,10 +662,22 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(|error| error.to_string())?;
             let database = Database::new(app_data.join("nekuloader.db"))?;
+            let music_dir = app
+                .path()
+                .audio_dir()
+                .unwrap_or_else(|_| PathBuf::from(home_directory()).join("Music"));
             database.mark_running_jobs_interrupted()?;
-            let legacy_imported = database.import_legacy(&home_directory())?;
+            // An unreadable 3.1 profile is not worth refusing to start over.
+            let legacy_imported = database
+                .import_legacy(&home_directory(), default_settings(&music_dir))
+                .unwrap_or_else(|error| {
+                    log::warn!("NekuLoader 3.1 settings were not imported: {error}");
+                    false
+                });
+            // Copies left behind if the app was closed while sharing.
+            let _ = std::fs::remove_dir_all(app_data.join("share-cache"));
             if let Some(image) = database
-                .load_settings(AppSettings::defaults(&home_directory()))?
+                .load_settings(default_settings(&music_dir))?
                 .background_image_path
                 .map(PathBuf::from)
                 .filter(|image| image.is_file())
@@ -583,6 +691,8 @@ pub fn run() {
                 pending: Arc::new(Mutex::new(VecDeque::new())),
                 share: Arc::new(ShareManager::default()),
                 legacy_imported,
+                music_dir,
+                installing: Arc::new(AtomicBool::new(false)),
             });
             Ok(())
         })
@@ -598,6 +708,8 @@ pub fn run() {
             start_job,
             pause_job,
             cancel_job,
+            remove_job,
+            clear_history,
             save_playback_state,
             load_playback_state,
             resolve_playable_url,
@@ -612,8 +724,13 @@ pub fn run() {
             stop_wifi_share,
             current_wifi_share,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running NekuLoader");
+        .build(tauri::generate_context!())
+        .expect("error while starting NekuLoader")
+        .run(|app, event| {
+            if let RunEvent::ExitRequested { .. } = event {
+                tauri::async_runtime::block_on(pause_everything(app));
+            }
+        });
 }
 
 #[cfg(test)]

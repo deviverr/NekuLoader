@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { open } from "@tauri-apps/plugin-dialog";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type {
   AndroidDevice,
@@ -11,6 +11,7 @@ import type {
   CustomThemeColors,
   DownloadJob,
   DownloadRequest,
+  HistoryEntry,
   LibraryTrack,
   MediaKind,
   MediaPreview,
@@ -18,6 +19,7 @@ import type {
   Provider,
   SourceDetection,
   ToolInfo,
+  ToolProgress,
 } from "../types";
 
 export type { LibraryTrack } from "../types";
@@ -35,6 +37,8 @@ declare global {
 }
 
 export const isTauri = () => Boolean(window.__TAURI_INTERNALS__);
+/** How "paste" is written on this keyboard. */
+export const pasteShortcut = /Mac/.test(navigator.userAgent) ? "⌘V" : "Ctrl+V";
 export const releasesUrl = "https://github.com/deviverr/NekuLoader/releases";
 
 const browserDefaults: BootstrapResponse = {
@@ -82,8 +86,10 @@ const browserDefaults: BootstrapResponse = {
     { name: "JavaScript runtime", required: true, installed: false, status: "Desktop backend required" },
   ],
   legacyImported: false,
-  version: "3.2.0-alpha.1",
+  version: __APP_VERSION__,
   isWindows: false,
+  firstRun: false,
+  installing: false,
   playback: {
     queueTrackIds: [],
     currentIndex: null,
@@ -133,7 +139,7 @@ export async function queueDownload(request: DownloadRequest): Promise<DownloadJ
     progress: 0,
     speed: "",
     eta: "",
-    stage: "Waiting",
+    stage: "Ready to start",
     createdAt: now,
     updatedAt: now,
   };
@@ -142,6 +148,13 @@ export async function queueDownload(request: DownloadRequest): Promise<DownloadJ
 export const startJob = (jobId: string) => (isTauri() ? invoke<void>("start_job", { jobId }) : Promise.resolve());
 export const pauseJob = (jobId: string) => (isTauri() ? invoke<void>("pause_job", { jobId }) : Promise.resolve());
 export const cancelJob = (jobId: string) => (isTauri() ? invoke<void>("cancel_job", { jobId }) : Promise.resolve());
+
+/** Takes a job off the list. Music it already saved stays on disk. */
+export const removeJob = (jobId: string) => (isTauri() ? invoke<void>("remove_job", { jobId }) : Promise.resolve());
+
+export async function clearHistory(): Promise<HistoryEntry[]> {
+  return isTauri() ? invoke("clear_history") : [];
+}
 
 export async function saveSettings(settings: AppSettings): Promise<AppSettings> {
   return isTauri() ? invoke("save_settings", { settings }) : settings;
@@ -184,6 +197,23 @@ export async function installComponents(): Promise<ToolInfo[]> {
     throw new Error("Component installation is available in the installed desktop app.");
   }
   return invoke("install_components");
+}
+
+export async function onToolProgress(callback: (progress: ToolProgress) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<ToolProgress>("tools:progress", ({ payload }) => callback(payload));
+}
+
+/** Fires when an installation ends, whichever window started it. */
+export async function onToolsFinished(callback: (error: string | null) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<string | null>("tools:finished", ({ payload }) => callback(payload));
+}
+
+/** Opens a NekuLoader page in the default browser. */
+export async function openLink(url: string): Promise<void> {
+  if (isTauri()) await openUrl(url);
+  else window.open(url, "_blank", "noreferrer");
 }
 
 export async function chooseFolder(): Promise<string | null> {

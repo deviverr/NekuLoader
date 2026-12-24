@@ -19,10 +19,12 @@ const RESTARTABLE = ["queued", "paused", "interrupted", "failed", "cancelled"];
 export function QueueView({
   jobs,
   logs,
+  onRemoved,
   toast,
 }: {
   jobs: DownloadJob[];
   logs: Record<string, string[]>;
+  onRemoved: (jobId: string) => void;
   toast: (message: string, tone?: "success" | "error" | "info") => void;
 }) {
   const t = useT();
@@ -31,6 +33,21 @@ export function QueueView({
     ["queued", "paused", "interrupted"].includes(job.status),
   );
   const completed = jobs.filter((job) => job.status === "completed");
+  const finished = jobs.filter((job) => ["completed", "cancelled"].includes(job.status));
+
+  async function remove(jobId: string) {
+    await api.removeJob(jobId);
+    onRemoved(jobId);
+  }
+
+  /** One after another, so that the oldest starts first. */
+  async function each(list: DownloadJob[], action: (jobId: string) => Promise<void>) {
+    try {
+      for (const job of list) await action(job.id);
+    } catch (error) {
+      toast(errorMessage(error), "error");
+    }
+  }
 
   return (
     <div className="view-stack">
@@ -46,12 +63,30 @@ export function QueueView({
           title={t("queue.title")}
           aside={<span className="muted">{t("ui.177")} </span>}
         />
+        {(waiting.length > 0 || finished.length > 0) && (
+          <div className="setting-actions">
+            {waiting.length > 0 && (
+              <button
+                type="button"
+                className="button button--primary"
+                onClick={() => void each([...waiting].reverse(), api.startJob)}
+              >
+                {t("Start all")}
+              </button>
+            )}
+            {finished.length > 0 && (
+              <button type="button" className="button" onClick={() => void each(finished, remove)}>
+                {t("Clear finished")}
+              </button>
+            )}
+          </div>
+        )}
         {jobs.length === 0 ? (
           <Empty title={t("ui.178")} text={t("ui.179")} />
         ) : (
           <div className="job-list">
             {jobs.map((job) => (
-              <JobRow key={job.id} job={job} log={logs[job.id]} toast={toast} />
+              <JobRow key={job.id} job={job} log={logs[job.id]} onRemove={() => remove(job.id)} toast={toast} />
             ))}
           </div>
         )}
@@ -72,10 +107,12 @@ function Summary({ label, value }: { label: string; value: number }) {
 function JobRow({
   job,
   log,
+  onRemove,
   toast,
 }: {
   job: DownloadJob;
   log?: string[];
+  onRemove: () => Promise<void>;
   toast: (message: string, tone?: "success" | "error" | "info") => void;
 }) {
   const t = useT();
@@ -108,16 +145,16 @@ function JobRow({
         <Progress value={job.progress} />
 
         <div className="job__meta">
-          <span>{job.stage}</span>
+          <span>{t(job.stage)}</span>
           <span>
             {job.speed}
             {job.speed && job.eta ? " · " : ""}
-            {job.eta ? `${job.eta} left` : ""}
+            {job.eta ? t("{0} left", job.eta) : ""}
           </span>
           <strong>{Math.round(job.progress)}%</strong>
         </div>
 
-        {job.error && <p className="job__error">{job.error}</p>}
+        {job.error && <p className="job__error">{t(job.error)}</p>}
 
         {lines.length > 0 && (
           <div className="job__log">
@@ -162,13 +199,18 @@ function JobRow({
             onClick={act(() => api.startJob(job.id))}
           />
         )}
-        {job.status !== "completed" && (
+        {job.status === "completed" && (
           <IconButton
-            glyph="✕"
-            label={t("ui.186")}
-            onClick={act(() => api.cancelJob(job.id))}
+            glyph="⌂"
+            label={t("Show in folder")}
+            onClick={act(() => api.reveal(job.request.outputDir))}
           />
         )}
+        <IconButton
+          glyph="✕"
+          label={running ? t("ui.186") : t("Remove from list")}
+          onClick={act(() => (running ? api.cancelJob(job.id) : onRemove()))}
+        />
       </div>
     </article>
   );

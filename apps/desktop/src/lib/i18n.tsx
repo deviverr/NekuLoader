@@ -1,3 +1,4 @@
+import { fill, matchTemplate, messages } from "./messages";
 import { supplemental } from "./supplemental";
 import { createContext, useCallback, useContext, type ReactNode } from "react";
 
@@ -19,7 +20,7 @@ const en: Dictionary = {
   "cap.matching": "metadata matching",
   "status.detected": "detected",
   "composer.placeholder": "Paste a music link",
-  "composer.hint": "⌘V anywhere · drop a link · Enter to download",
+  "composer.hint": "{0} anywhere · drop a link · Enter to download",
   "composer.clipboard": "Link in clipboard:",
   "composer.reading": "Reading link…",
   "nav.download": "Download",
@@ -92,7 +93,7 @@ const ru: Dictionary = {
   "cap.matching": "поиск по каталогу",
   "status.detected": "распознано",
   "composer.placeholder": "Вставьте ссылку на музыку",
-  "composer.hint": "⌘V где угодно · перетащите ссылку · Enter — скачать",
+  "composer.hint": "{0} где угодно · перетащите ссылку · Enter — скачать",
   "composer.clipboard": "Ссылка в буфере:",
   "composer.reading": "Читаю ссылку…",
   "nav.download": "Загрузка",
@@ -165,7 +166,7 @@ const uk: Dictionary = {
   "cap.matching": "пошук за каталогом",
   "status.detected": "розпізнано",
   "composer.placeholder": "Вставте посилання на музику",
-  "composer.hint": "⌘V будь-де · перетягніть посилання · Enter — завантажити",
+  "composer.hint": "{0} будь-де · перетягніть посилання · Enter — завантажити",
   "composer.clipboard": "Посилання в буфері:",
   "composer.reading": "Читаю посилання…",
   "nav.download": "Завантаження",
@@ -238,7 +239,7 @@ const es: Dictionary = {
   "cap.matching": "búsqueda por catálogo",
   "status.detected": "detectado",
   "composer.placeholder": "Pega un enlace de música",
-  "composer.hint": "⌘V en cualquier lugar · suelta un enlace · Enter para descargar",
+  "composer.hint": "{0} en cualquier lugar · suelta un enlace · Enter para descargar",
   "composer.clipboard": "Enlace en el portapapeles:",
   "composer.reading": "Leyendo enlace…",
   "nav.download": "Descargar",
@@ -311,7 +312,7 @@ const fr: Dictionary = {
   "cap.matching": "recherche par catalogue",
   "status.detected": "détecté",
   "composer.placeholder": "Collez un lien musical",
-  "composer.hint": "⌘V partout · déposez un lien · Entrée pour télécharger",
+  "composer.hint": "{0} partout · déposez un lien · Entrée pour télécharger",
   "composer.clipboard": "Lien dans le presse-papiers :",
   "composer.reading": "Lecture du lien…",
   "nav.download": "Télécharger",
@@ -384,7 +385,7 @@ const de: Dictionary = {
   "cap.matching": "Katalogsuche",
   "status.detected": "erkannt",
   "composer.placeholder": "Musiklink einfügen",
-  "composer.hint": "⌘V überall · Link hineinziehen · Enter zum Herunterladen",
+  "composer.hint": "{0} überall · Link hineinziehen · Enter zum Herunterladen",
   "composer.clipboard": "Link in der Zwischenablage:",
   "composer.reading": "Link wird gelesen…",
   "nav.download": "Download",
@@ -458,7 +459,7 @@ const DICTIONARIES: Record<Language, Dictionary> = {
 };
 
 for (const language of LANGUAGES) {
-  Object.assign(DICTIONARIES[language], supplemental[language]);
+  Object.assign(DICTIONARIES[language], supplemental[language], messages[language]);
 }
 
 const LanguageContext = createContext<Language>("English");
@@ -468,19 +469,38 @@ export function LanguageProvider({ language, children }: { language: string; chi
   return <LanguageContext.Provider value={resolved}>{children}</LanguageContext.Provider>;
 }
 
-/** Translation lookup; falls back to English, then to the key itself. */
+/**
+ * Translation lookup by key or by English text. Falls back to English, then to
+ * the text itself, so anything the app reports can be passed through it.
+ */
 export function useT() {
   const language = useContext(LanguageContext);
   return useCallback(
-    (key: string) => DICTIONARIES[language][key] ?? en[key] ?? key,
+    (key: string, ...values: Array<string | number>) => translate(language, key, ...values),
     [language],
   );
 }
 
 /** For code outside the provider (the App shell builds menus before it). */
-export function translate(language: string, key: string): string {
+export function translate(language: string, key: string, ...values: Array<string | number>): string {
   const resolved = (LANGUAGES as readonly string[]).includes(language) ? (language as Language) : "English";
-  return DICTIONARIES[resolved][key] ?? en[key] ?? key;
+  const dictionary = DICTIONARIES[resolved];
+  const text = dictionary[key] ?? en[key];
+  if (text !== undefined) return values.length ? fill(text, values) : text;
+  const made = matchTemplate(key);
+  return made ? fill(dictionary[made.key], made.values) : key;
+}
+
+/** The interface language that suits this computer, for the first launch. */
+export function systemLanguage(): Language {
+  const codes: Record<string, Language> = {
+    ru: "Русский",
+    uk: "Українська",
+    es: "Español",
+    fr: "Français",
+    de: "Deutsch",
+  };
+  return codes[navigator.language.slice(0, 2).toLowerCase()] ?? "English";
 }
 
 export function dictionaryKeys(language: Language): string[] {

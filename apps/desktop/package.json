@@ -1,7 +1,7 @@
 {
   "name": "nekuloader-desktop",
   "private": true,
-  "version": "3.2.0-alpha.4",
+  "version": "3.2.0-beta.1",
   "description": "NekuLoader native cross-platform music downloader",
   "packageManager": "npm@11.12.1",
   "type": "module",
@@ -32,9 +32,9 @@
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^4.6.0",
-    "jsdom": "^26.0.0",
+    "jsdom": "^31.3.0",
     "typescript": "~5.8.3",
-    "vite": "^7.0.4",
+    "vite": "^7.3.8",
     "vitest": "^4.1.12"
   }
 }

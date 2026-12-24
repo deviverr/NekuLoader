@@ -7,7 +7,7 @@
 
 use std::{
     io::Write,
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -20,13 +20,16 @@ use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Mutex,
+    sync::{Mutex, Semaphore},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub const SHARE_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const MAX_REQUEST_HEAD: usize = 8 * 1024;
+/// A phone opens a handful of connections; anything beyond this is refused.
+const MAX_CONNECTIONS: usize = 32;
+const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,7 +105,8 @@ impl ShareManager {
             "No local network connection was found. Connect this computer to Wi-Fi or Ethernet."
                 .to_string()
         })?;
-        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+        // Only the advertised address, not every interface (VPNs included).
+        let listener = TcpListener::bind(SocketAddr::new(ip, 0))
             .await
             .map_err(|error| format!("Could not open a network port: {error}"))?;
         let port = listener
@@ -138,24 +142,36 @@ impl ShareManager {
         tokio::spawn(async move {
             let deadline = tokio::time::sleep(SHARE_LIFETIME);
             tokio::pin!(deadline);
+            let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+            // Stopping or expiring also ends the transfers already running.
+            let stopped = cancel.child_token();
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = &mut deadline => break,
                     accepted = listener.accept() => {
-                        if let Ok((stream, _)) = accepted {
-                            let context = Arc::clone(&context);
-                            tokio::spawn(async move {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(60 * 60),
-                                    handle(stream, context),
-                                )
-                                .await;
-                            });
-                        }
+                        let Ok((stream, _)) = accepted else {
+                            // Out of sockets, for example: do not spin.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        };
+                        // Over the limit the connection is simply closed.
+                        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                            continue;
+                        };
+                        let context = Arc::clone(&context);
+                        let stopped = stopped.clone();
+                        tokio::spawn(async move {
+                            let _slot = slot;
+                            tokio::select! {
+                                _ = stopped.cancelled() => {}
+                                _ = handle(stream, context) => {}
+                            }
+                        });
                     }
                 }
             }
+            stopped.cancel();
             if let Some(zip) = context.zip.lock().await.take() {
                 let _ = tokio::fs::remove_file(zip).await;
             }
@@ -235,7 +251,8 @@ fn parse_range(value: &str) -> Option<(u64, Option<u64>)> {
 }
 
 async fn handle(mut stream: TcpStream, context: Arc<ShareContext>) {
-    let Some(request) = read_request(&mut stream).await else {
+    let request = tokio::time::timeout(REQUEST_HEAD_TIMEOUT, read_request(&mut stream)).await;
+    let Ok(Some(request)) = request else {
         let _ = respond_text(&mut stream, 400, "Bad Request").await;
         return;
     };

@@ -6,7 +6,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 
@@ -15,7 +14,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::process::Command;
 
-use crate::{tagging, tooling};
+use crate::{process, tagging, tooling};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +79,8 @@ pub async fn repair<R: Runtime>(
             command
                 .args([
                     "--ignore-config",
+                    "--encoding",
+                    "utf-8",
                     "--no-plugin-dirs",
                     "--no-exec",
                     "--no-update",
@@ -96,14 +97,10 @@ pub async fn repair<R: Runtime>(
                 .arg("-o")
                 .arg(target.with_extension("%(ext)s"))
                 .arg("--")
-                .arg(&url)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
+                .arg(&url);
             let jpeg = target.with_extension("jpg");
-            let ran = tokio::time::timeout(Duration::from_secs(60), command.status()).await;
-            if matches!(ran, Ok(Ok(status)) if status.success())
+            let ran = process::output(&mut command, Duration::from_secs(60)).await;
+            if ran.is_ok_and(|output| output.status.success())
                 && let Ok(bytes) = std::fs::read(&jpeg)
             {
                 let path = track.clone();

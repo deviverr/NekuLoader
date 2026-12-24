@@ -43,7 +43,7 @@ export function PlayerScreen({ library, scanError }: { library: LibraryTrack[]; 
           {t("player.upNext")} · {player.queue.length}
         </button>
       </div>
-      {panel === "music" && scanError && <Notice tone="warning">{scanError}</Notice>}
+      {panel === "music" && scanError && <Notice tone="warning">{t(scanError)}</Notice>}
       {panel === "music" ? (
         <MusicBrowser library={library} />
       ) : (
@@ -111,7 +111,7 @@ export function PlayerScreen({ library, scanError }: { library: LibraryTrack[]; 
 
   return (
     <div className="player">
-      {player.error && <Notice tone="error">{player.error}</Notice>}
+      {player.error && <Notice tone="error">{t(player.error)}</Notice>}
 
       {/* The cover, blurred and dimmed, lights the panel behind the art. */}
       {cover && (
@@ -159,7 +159,7 @@ export function PlayerScreen({ library, scanError }: { library: LibraryTrack[]; 
               max={Math.max(duration, 1)}
               step={0.5}
               value={Math.min(player.positionSeconds, duration || 0)}
-              aria-label="Seek"
+              aria-label={t("Seek")}
               onChange={(event) => player.seek(Number(event.target.value))}
             />
           </div>
@@ -171,7 +171,7 @@ export function PlayerScreen({ library, scanError }: { library: LibraryTrack[]; 
             type="button"
             className={player.shuffle ? "mode mode--on" : "mode"}
             aria-pressed={player.shuffle}
-            title="Shuffle"
+            title={t("Shuffle")}
             onClick={player.toggleShuffle}
           >
             <PixelIcon name="shuffle" />
@@ -179,7 +179,7 @@ export function PlayerScreen({ library, scanError }: { library: LibraryTrack[]; 
           <button
             type="button"
             className="transport-button"
-            aria-label="Previous track"
+            aria-label={t("Previous track")}
             onClick={player.previous}
           >
             <PixelIcon name="prev" />
@@ -187,7 +187,7 @@ export function PlayerScreen({ library, scanError }: { library: LibraryTrack[]; 
           <button
             type="button"
             className="transport-button transport-button--play"
-            aria-label={playing ? "Pause" : "Play"}
+            aria-label={t(playing ? "ui.183" : "Play")}
             onClick={player.toggle}
           >
             <PixelIcon name={playing ? "pause" : "play"} size={20} />
@@ -195,7 +195,7 @@ export function PlayerScreen({ library, scanError }: { library: LibraryTrack[]; 
           <button
             type="button"
             className="transport-button"
-            aria-label="Next track"
+            aria-label={t("Next track")}
             onClick={player.next}
           >
             <PixelIcon name="next" />
@@ -203,7 +203,7 @@ export function PlayerScreen({ library, scanError }: { library: LibraryTrack[]; 
           <button
             type="button"
             className={player.repeatMode === "off" ? "mode" : "mode mode--on"}
-            title={`Repeat: ${player.repeatMode}`}
+            title={t(`Repeat: ${player.repeatMode}`)}
             onClick={player.cycleRepeat}
           >
             <PixelIcon name={player.repeatMode === "one" ? "repeatOne" : "repeat"} />
@@ -218,7 +218,7 @@ export function PlayerScreen({ library, scanError }: { library: LibraryTrack[]; 
             max={1}
             step={0.05}
             value={player.volume}
-            aria-label="Volume"
+            aria-label={t("Volume")}
             onChange={(event) => player.setVolume(Number(event.target.value))}
           />
         </label>
@@ -242,6 +242,7 @@ function QueueRow({
   onPlay: () => void;
   onRemove: () => void;
 }) {
+  const t = useT();
   const cover = useArtwork(track.path, track.hasArtwork ?? true);
 
   return (
@@ -252,14 +253,14 @@ function QueueRow({
         </span>
         <span className="queue-row__text">
           <strong>{track.title}</strong>
-          <small>{track.artist || track.album || "Local audio"}</small>
+          <small>{track.artist || track.album || t("Local audio")}</small>
         </span>
         <span className="player__time">{formatDuration(track.durationSeconds)}</span>
       </button>
       <button
         type="button"
         className="queue-row__remove"
-        aria-label={`Remove ${track.title} from queue`}
+        aria-label={t("Remove {0}", track.title)}
         onClick={onRemove}
       >
         ✕
@@ -396,7 +397,7 @@ function AlbumRow({
             const active = track.id === currentId;
             return (
               <li key={track.id}>
-                <button type="button" className={active ? "album-track album-track--active" : "album-track"} aria-label={`${active && playing ? "Pause" : "Play"} ${track.title}`} onClick={() => onPlay(index)}>
+                <button type="button" className={active ? "album-track album-track--active" : "album-track"} aria-label={t(active && playing ? "Pause {0}" : "Play {0}", track.title)} onClick={() => onPlay(index)}>
                   <span className="album-track__index">{active ? (playing ? "❚❚" : "▶") : String(track.trackNumber ?? index + 1).padStart(2, "0")}</span>
                   <span className="album-track__title">{track.title}</span>
                   <span className="album-track__meta">{track.format}</span>

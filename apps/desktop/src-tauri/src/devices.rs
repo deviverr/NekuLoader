@@ -126,7 +126,7 @@ async fn push_with_adb<R: Runtime>(
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_default();
         let remote = format!("{destination}/{name}");
-        let result = adb_command(&adb)
+        let result = adb_command(adb)
             .args(["-s", device_id, "push"])
             .arg(file)
             .arg(&remote)
@@ -137,7 +137,7 @@ async fn push_with_adb<R: Runtime>(
                 // Best effort: ask the media scanner to index the new file so
                 // music players see it without a reboot.
                 let uri = format!("file://{remote}");
-                let _ = adb_command(&adb)
+                let _ = adb_command(adb)
                     .args([
                         "-s",
                         device_id,

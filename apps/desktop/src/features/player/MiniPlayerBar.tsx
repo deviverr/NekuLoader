@@ -2,6 +2,7 @@ import { AsciiArt } from "../../ascii/AsciiArt";
 import { cassetteFrames } from "../../ascii/frames/cassette";
 import { IconButton } from "../../components";
 import { formatDuration } from "../../lib/formats";
+import { useT } from "../../lib/i18n";
 import { usePlayer } from "./PlayerProvider";
 import "./player.css";
 
@@ -13,6 +14,7 @@ const REPEAT_GLYPH = { off: "↻", one: "↻¹", all: "↻∞" } as const;
  */
 export function MiniPlayerBar({ onExpand }: { onExpand: () => void }) {
   const player = usePlayer();
+  const t = useT();
   if (!player.current) return null;
 
   const { current, playing, positionSeconds, durationSeconds } = player;
@@ -31,18 +33,18 @@ export function MiniPlayerBar({ onExpand }: { onExpand: () => void }) {
 
       <button type="button" className="mini-player__meta" onClick={onExpand}>
         <strong>{current.title}</strong>
-        <small>{current.artist || current.album || "Local audio"}</small>
+        <small>{current.artist || current.album || t("Local audio")}</small>
       </button>
 
       <div className="mini-player__transport">
-        <IconButton glyph="⏮" label="Previous track" onClick={player.previous} />
+        <IconButton glyph="⏮" label={t("Previous track")} onClick={player.previous} />
         <IconButton
           glyph={playing ? "❚❚" : "▶"}
-          label={playing ? "Pause" : "Play"}
+          label={t(playing ? "ui.183" : "Play")}
           accent
           onClick={player.toggle}
         />
-        <IconButton glyph="⏭" label="Next track" onClick={player.next} />
+        <IconButton glyph="⏭" label={t("Next track")} onClick={player.next} />
       </div>
 
       <div className="mini-player__seek">
@@ -53,7 +55,7 @@ export function MiniPlayerBar({ onExpand }: { onExpand: () => void }) {
           max={Math.max(duration, 1)}
           step={0.5}
           value={Math.min(positionSeconds, duration || 0)}
-          aria-label="Seek"
+          aria-label={t("Seek")}
           onChange={(event) => player.seek(Number(event.target.value))}
         />
         <span className="mini-player__time">{formatDuration(duration)}</span>
@@ -64,7 +66,7 @@ export function MiniPlayerBar({ onExpand }: { onExpand: () => void }) {
           type="button"
           className={player.shuffle ? "mode mode--on" : "mode"}
           aria-pressed={player.shuffle}
-          title="Shuffle"
+          title={t("Shuffle")}
           onClick={player.toggleShuffle}
         >
           ⤨
@@ -72,7 +74,7 @@ export function MiniPlayerBar({ onExpand }: { onExpand: () => void }) {
         <button
           type="button"
           className={player.repeatMode === "off" ? "mode" : "mode mode--on"}
-          title={`Repeat: ${player.repeatMode}`}
+          title={t(`Repeat: ${player.repeatMode}`)}
           onClick={player.cycleRepeat}
         >
           {REPEAT_GLYPH[player.repeatMode]}
@@ -84,7 +86,7 @@ export function MiniPlayerBar({ onExpand }: { onExpand: () => void }) {
           max={1}
           step={0.05}
           value={player.volume}
-          aria-label="Volume"
+          aria-label={t("Volume")}
           onChange={(event) => player.setVolume(Number(event.target.value))}
         />
       </div>

@@ -359,9 +359,10 @@ input[type="color"] {
 
 .toast {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 9px;
   padding: 11px 12px;
+  pointer-events: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--surface-solid);
@@ -369,6 +370,15 @@ input[type="color"] {
   font-size: 11px;
   line-height: 1.45;
   animation: toast-in calc(220ms / max(var(--motion-scale), 0.001)) ease-out;
+}
+
+.toast__close {
+  align-self: start;
+  border: 0;
+  background: none;
+  color: var(--text-faint);
+  font: inherit;
+  cursor: pointer;
 }
 
 @keyframes toast-in {

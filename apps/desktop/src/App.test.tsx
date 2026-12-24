@@ -1,11 +1,12 @@
 import { QueueView } from "./features/queue/QueueView";
 import { HistoryView } from "./features/history/HistoryView";
 import type { DownloadJob } from "./types";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DownloadView, extractLink } from "./features/download/DownloadView";
-import { dictionaryKeys, LANGUAGES, LanguageProvider } from "./lib/i18n";
+import { dictionaryKeys, LANGUAGES, LanguageProvider, translate } from "./lib/i18n";
+import { compareVersions, findUpdate } from "./lib/update";
 import App from "./App";
 import * as api from "./lib/api";
 import {
@@ -258,6 +259,124 @@ describe("translations", () => {
   });
 });
 
+describe("reported texts", () => {
+  it("translates what the native side sends, including its variable parts", () => {
+    expect(translate("Русский", "Track 3 of 12: One of these days")).toBe("Трек 3 из 12: One of these days");
+    expect(translate("Deutsch", "Track 3 of 12")).toBe("Titel 3 von 12");
+    expect(translate("Русский", "Complete · 2 unavailable")).toBe("Готово · недоступно: 2");
+    expect(translate("English", "Track 3 of 12")).toBe("Track 3 of 12");
+    expect(translate("Русский", "something new")).toBe("something new");
+  });
+});
+
+describe("updates", () => {
+  const release = (tag_name: string, prerelease = false, draft = false) => ({ tag_name, prerelease, draft });
+  const answer = (releases: unknown[]) =>
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => releases }));
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("orders versions the way releases are numbered", () => {
+    const ordered = ["3.1.0", "3.2.0-alpha.4", "3.2.0-beta.2", "3.2.0-beta.10", "3.2.0", "3.10.0"];
+    expect([...ordered].reverse().sort(compareVersions)).toEqual(ordered);
+  });
+
+  it("offers pre-releases only to people already on one", async () => {
+    answer([release("v3.3.0-beta.1", true), release("v3.2.1"), release("v9.0.0", false, true), release("nightly")]);
+    expect((await findUpdate("3.2.0"))?.version).toBe("3.2.1");
+    expect(await findUpdate("3.2.0-beta.1")).toEqual({
+      version: "3.3.0-beta.1",
+      url: "https://github.com/deviverr/NekuLoader/releases/tag/v3.3.0-beta.1",
+    });
+    expect(await findUpdate("3.4.0")).toBeUndefined();
+  });
+});
+
+describe("first launch", () => {
+  it("starts in the language of the computer and remembers it", async () => {
+    vi.spyOn(navigator, "language", "get").mockReturnValue("uk-UA");
+    vi.spyOn(api, "bootstrap").mockResolvedValue(bootstrapFixture({ firstRun: true }));
+    const save = vi.spyOn(api, "saveSettings").mockImplementation(async (value) => value);
+    render(<App />);
+    expect(await screen.findByLabelText("Посилання на музику")).toBeInTheDocument();
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ language: "Українська" }));
+  });
+
+  it("keeps showing install progress after Settings is closed", async () => {
+    let report: (progress: { file: string; downloaded: number; total: number }) => void = () => {};
+    vi.spyOn(api, "bootstrap").mockResolvedValue(
+      bootstrapFixture({ tools: [{ name: "yt-dlp", required: true, installed: false, status: "Missing" }] }),
+    );
+    vi.spyOn(api, "onToolProgress").mockImplementation(async (callback) => {
+      report = callback;
+      return () => undefined;
+    });
+    vi.spyOn(api, "installComponents").mockImplementation(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Install required components" }));
+    act(() => report({ file: "yt-dlp.exe", downloaded: 1024, total: 4096 }));
+    expect(screen.getByText(/yt-dlp\.exe · 1\.0 KB of 4\.0 KB/)).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
+  });
+});
+
+describe("settings", () => {
+  it("saves an edit made just before the window is closed", async () => {
+    vi.spyOn(api, "bootstrap").mockResolvedValue(bootstrapFixture());
+    const save = vi.spyOn(api, "saveSettings").mockImplementation(async (value) => value);
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByLabelText("Music link");
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("menuitem", { name: /Preferences/ }));
+    await user.click(screen.getByRole("switch", { name: "Embed metadata" }));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ embedMetadata: false })));
+  });
+
+  it("ignores arrow keys behind an open window", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByLabelText("Music link");
+    await user.click(screen.getByRole("button", { name: "View" }));
+    await user.click(screen.getByRole("menuitem", { name: /Queue/ }));
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: /Download/, hidden: true })).toHaveAttribute("aria-selected", "true");
+  });
+});
+
+describe("queue controls", () => {
+  const job = (id: string, status: DownloadJob["status"]): DownloadJob => ({
+    id,
+    request: {
+      url: "https://youtu.be/x", provider: "youTube", mediaKind: "track", format: "mp3", quality: "320",
+      outputDir: "/Music", trackNumbers: true, embedMetadata: true, embedArtwork: true,
+    },
+    title: id, artist: "", status, progress: 0, speed: "", eta: "", stage: "",
+    createdAt: "2026-12-24T00:00:00Z", updatedAt: "2026-12-24T00:00:00Z",
+  });
+
+  it("starts waiting jobs oldest first and clears finished ones", async () => {
+    const start = vi.spyOn(api, "startJob").mockResolvedValue(undefined);
+    const remove = vi.spyOn(api, "removeJob").mockResolvedValue(undefined);
+    const onRemoved = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <QueueView
+        jobs={[job("newer", "queued"), job("older", "paused"), job("done", "completed")]}
+        logs={{}}
+        onRemoved={onRemoved}
+        toast={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Start all" }));
+    expect(start.mock.calls.map(([id]) => id)).toEqual(["older", "newer"]);
+    await user.click(screen.getByRole("button", { name: "Clear finished" }));
+    expect(remove).toHaveBeenCalledExactlyOnceWith("done");
+    expect(onRemoved).toHaveBeenCalledWith("done");
+  });
+});
+
 describe("download resolution", () => {
   it("clears the previous preview while a new link is being resolved", async () => {
     const user = userEvent.setup();
@@ -331,7 +450,7 @@ describe("collection recovery", () => {
       },
     };
     const { rerender } = render(
-      <QueueView jobs={[job]} logs={{}} toast={vi.fn()} />,
+      <QueueView jobs={[job]} logs={{}} onRemoved={vi.fn()} toast={vi.fn()} />,
     );
     await user.click(
       screen.getByRole("button", { name: "Retry missing tracks" }),
@@ -341,6 +460,7 @@ describe("collection recovery", () => {
       <QueueView
         jobs={[{ ...job, unavailableTracks: 0 }]}
         logs={{}}
+        onRemoved={vi.fn()}
         toast={vi.fn()}
       />,
     );
@@ -363,7 +483,7 @@ describe("localized secondary screens", () => {
     for (const [index, language] of LANGUAGES.entries()) {
       const view = render(
         <LanguageProvider language={language}>
-          <HistoryView history={[]} />
+          <HistoryView history={[]} onClear={vi.fn()} />
         </LanguageProvider>,
       );
       expect(

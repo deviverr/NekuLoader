@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use std::io;
 use std::{
     collections::VecDeque,
     env,
@@ -13,11 +11,9 @@ use std::{
 use chrono::Utc;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
-#[cfg(unix)]
-use tokio::time::{Instant, sleep};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::{Child, Command},
+    io::AsyncReadExt,
+    process::Command,
     sync::{Mutex, mpsc},
     time::timeout,
 };
@@ -28,7 +24,8 @@ use crate::{
         AppSettings, DownloadJob, JobEvent, JobLogEvent, JobStatus, MediaKind, MediaPreview,
         Provider,
     },
-    provider, resolver,
+    process::{self, terminate_tree},
+    provider, resolver, staging,
     storage::Database,
     tagging,
     tooling::{self, Toolchain},
@@ -119,6 +116,8 @@ pub async fn inspect_link(
     let mut command = Command::new(yt_dlp);
     command.args([
         "--ignore-config",
+        "--encoding",
+        "utf-8",
         "--no-plugin-dirs",
         "--no-exec",
         "--no-update",
@@ -145,22 +144,20 @@ pub async fn inspect_link(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    configure_process_tree(&mut command);
 
-    let mut child = command
-        .spawn()
+    let mut child = process::spawn(&mut command)
         .map_err(|error| format!("Could not start yt-dlp: {error}"))?;
     let stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
-            terminate_process_tree(&mut child).await;
+            terminate_tree(&mut child).await;
             return Err("yt-dlp metadata output was unavailable".into());
         }
     };
     let stderr = match child.stderr.take() {
         Some(stderr) => stderr,
         None => {
-            terminate_process_tree(&mut child).await;
+            terminate_tree(&mut child).await;
             return Err("yt-dlp metadata error stream was unavailable".into());
         }
     };
@@ -170,13 +167,13 @@ pub async fn inspect_link(
     let status = match timeout(METADATA_INSPECTION_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
-            terminate_process_tree(&mut child).await;
+            terminate_tree(&mut child).await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
             return Err(format!("Could not wait for yt-dlp metadata: {error}"));
         }
         Err(_) => {
-            terminate_process_tree(&mut child).await;
+            terminate_tree(&mut child).await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
             return Err("Metadata inspection timed out after 45 seconds".into());
@@ -227,11 +224,21 @@ pub async fn run_job(
     token: CancellationToken,
     paused: Arc<Mutex<bool>>,
 ) {
-    let result = run_job_inner(&mut job, &database, &app, &app_data, &token).await;
+    let output_dir = PathBuf::from(&job.request.output_dir);
+    let work = staging::folder(&output_dir, &job.id);
+    let result = run_job_inner(&mut job, &work, &database, &app, &app_data, &token).await;
+    // A paused job continues from its partial files; anything else is done
+    // with them. Tracks SpotDL finished before a cancel are kept.
+    if !(result.is_err() && *paused.lock().await) {
+        if token.is_cancelled() {
+            staging::promote(&work, &output_dir, true);
+        }
+        staging::discard(&work);
+    }
     match result {
         Ok(note) => {
             #[cfg(windows)]
-            if database.load_settings(AppSettings::defaults(&home_directory()))
+            if database.load_settings(AppSettings::defaults(&crate::home_directory()))
                 .map(|settings| settings.custom_folder_icons).unwrap_or(false)
                 && let Some(ffmpeg) = tooling::discover(&app_data).ffmpeg
                 && let Err(error) = crate::folder_icons::update(Path::new(&job.request.output_dir), &ffmpeg).await
@@ -280,6 +287,7 @@ pub async fn run_job(
 
 async fn run_job_inner(
     job: &mut DownloadJob,
+    work: &Path,
     database: &Database,
     app: &AppHandle,
     app_data: &Path,
@@ -297,8 +305,8 @@ async fn run_job_inner(
 
     let tools = tooling::discover(app_data);
     let settings = database
-        .load_settings(AppSettings::defaults(&home_directory()))
-        .unwrap_or_else(|_| AppSettings::defaults(&home_directory()));
+        .load_settings(AppSettings::defaults(&crate::home_directory()))
+        .unwrap_or_else(|_| AppSettings::defaults(&crate::home_directory()));
     std::fs::create_dir_all(&job.request.output_dir)
         .map_err(|error| format!("Cannot create output folder: {error}"))?;
 
@@ -306,19 +314,26 @@ async fn run_job_inner(
     set_stage(job, database, app, JobStatus::Preparing, backend.preparing_stage())?;
     if backend == DownloadBackend::Catalog
         || (backend == DownloadBackend::SpotDl && tools.spotdl.is_none()) {
-        return run_catalog_job(job, database, app, app_data, token, &tools, &settings).await;
+        return run_catalog_job(job, work, database, app, app_data, token, &tools, &settings).await;
     }
 
     let collection = is_collection(job);
+    let output_dir = PathBuf::from(&job.request.output_dir);
     let started_at = std::time::SystemTime::now() - Duration::from_secs(2);
+    if backend == DownloadBackend::SpotDl {
+        staging::prepare_tagged(work)?;
+    } else {
+        staging::prepare(work)?;
+    }
     let mut attempt = 0;
+    let mut files = Vec::new();
     let outcome = loop {
         attempt += 1;
         let (command, backend) =
-            build_download_command(job, &job.request.provider, &tools, app_data, &settings)?;
+            build_download_command(job, work, &job.request.provider, &tools, app_data, &settings)?;
         set_stage(job, database, app, JobStatus::Downloading, backend.running_stage())?;
         let mut item = (0_usize, 0_usize);
-        let outcome = run_streaming(command, backend.label(), job, database, app, token, |job, line| {
+        let outcome = run_streaming(command, backend.label(), job, database, app, token, &mut files, |job, line| {
             if let Some(position) = parse_item(line) {
                 item = position;
                 job.stage = format!("Track {} of {}", position.0, position.1);
@@ -343,17 +358,25 @@ async fn run_job_inner(
             }
             true
         })
-        .await?;
+        .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // Stopped part-way: the tracks already in place are finished.
+                finish_artwork(job, &files, started_at).await;
+                return Err(error);
+            }
+        };
         if attempt >= 2 || outcome.success || !is_transient_refusal(&outcome.tail) {
             break outcome;
         }
         retry_pause(job, database, app, token).await?;
     };
 
-    if job.request.embed_artwork {
-        let root = PathBuf::from(&job.request.output_dir);
-        let _ = tokio::task::spawn_blocking(move || finalize_artwork(&root, started_at)).await;
+    if backend == DownloadBackend::SpotDl {
+        staging::promote(work, &output_dir, !outcome.success);
     }
+    finish_artwork(job, &files, started_at).await;
     if outcome.success && outcome.errors == 0 {
         return Ok(None);
     }
@@ -368,7 +391,7 @@ async fn run_job_inner(
     }
     if backend == DownloadBackend::SpotDl {
         set_stage(job, database, app, JobStatus::Preparing, "SpotDL failed; trying public catalog matching")?;
-        return run_catalog_job(job, database, app, app_data, token, &tools, &settings).await;
+        return run_catalog_job(job, work, database, app, app_data, token, &tools, &settings).await;
     }
     Err(friendly_error(&outcome.tail))
 }
@@ -404,7 +427,9 @@ struct StreamOutcome {
 
 /// Runs a downloader process, streaming stdout and stderr into the job log
 /// and handing stdout lines to `on_stdout`, which returns true when it changed
-/// the job. Database writes and events are throttled to [`FLUSH_INTERVAL`].
+/// the job. Paths of finished tracks are added to `files` as they arrive, so
+/// they are known even when the run is stopped. Database writes and events are throttled to [`FLUSH_INTERVAL`].
+#[allow(clippy::too_many_arguments)]
 async fn run_streaming<R: tauri::Runtime, F>(
     mut command: Command,
     label: &str,
@@ -412,6 +437,7 @@ async fn run_streaming<R: tauri::Runtime, F>(
     database: &Database,
     app: &AppHandle<R>,
     token: &CancellationToken,
+    files: &mut Vec<PathBuf>,
     mut on_stdout: F,
 ) -> Result<StreamOutcome, String>
 where
@@ -421,33 +447,16 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    configure_process_tree(&mut command);
-    let mut child = command
-        .spawn()
+    let mut child = process::spawn(&mut command)
         .map_err(|error| format!("Could not start {label}: {error}"))?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        terminate_process_tree(&mut child).await;
+        terminate_tree(&mut child).await;
         return Err("Downloader output was unavailable".into());
     };
 
     let (sender, mut receiver) = mpsc::channel::<(bool, String)>(512);
-    let out_sender = sender.clone();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if out_sender.send((false, line)).await.is_err() {
-                break;
-            }
-        }
-    });
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if sender.send((true, line)).await.is_err() {
-                break;
-            }
-        }
-    });
+    tokio::spawn(process::forward_lines(stdout, false, sender.clone()));
+    tokio::spawn(process::forward_lines(stderr, true, sender));
 
     let mut tail = VecDeque::<String>::new();
     let invocation = std::iter::once(command.as_std().get_program())
@@ -467,12 +476,11 @@ where
     loop {
         tokio::select! {
             _ = token.cancelled() => {
-                terminate_process_tree(&mut child).await;
+                terminate_tree(&mut child).await;
                 return Err("Download stopped".into());
             }
             message = receiver.recv() => {
                 let Some((is_stderr, line)) = message else { break };
-                let line = line.trim_end().to_string();
                 if line.is_empty() {
                     continue;
                 }
@@ -480,7 +488,10 @@ where
                 if !is_stderr && on_stdout(job, &line) {
                     dirty = true;
                 }
-                if line.starts_with("neku-file|")
+                if let Some(path) = line.strip_prefix(FILE_MARKER) {
+                    files.push(PathBuf::from(path));
+                }
+                if line.starts_with(FILE_MARKER)
                     || line.starts_with("[ExtractAudio] Destination:")
                     || line.contains("has already been recorded in the archive")
                     || line.contains("has already been downloaded")
@@ -511,7 +522,7 @@ where
 
     let status = tokio::select! {
         _ = token.cancelled() => {
-            terminate_process_tree(&mut child).await;
+            terminate_tree(&mut child).await;
             return Err("Download stopped".into());
         }
         status = child.wait() => status.map_err(|error| error.to_string())?,
@@ -554,9 +565,11 @@ fn flush<R: tauri::Runtime>(
 }
 
 fn redact_home(line: &str) -> String {
-    match env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
-        Some(home) if !home.is_empty() => line.replace(&*home.to_string_lossy(), "~"),
-        _ => line.to_string(),
+    let home = crate::home_directory();
+    if Path::new(&home).is_absolute() {
+        line.replace(&home, "~")
+    } else {
+        line.to_string()
     }
 }
 
@@ -569,8 +582,10 @@ fn parse_item(line: &str) -> Option<(usize, usize)> {
 
 /// Downloads a Deezer or Apple Music link: catalog metadata, then one search
 /// per track, then catalog tags written over the match.
+#[allow(clippy::too_many_arguments)]
 async fn run_catalog_job(
     job: &mut DownloadJob,
+    work: &Path,
     database: &Database,
     app: &AppHandle,
     app_data: &Path,
@@ -597,8 +612,9 @@ async fn run_catalog_job(
         job.artist = catalog.artist.clone();
     }
     let collection = matches!(catalog.kind, MediaKind::Album | MediaKind::Playlist);
+    staging::prepare(work)?;
     let folder = if collection {
-        Path::new(&job.request.output_dir).join(sanitize_file_name(&catalog.title))
+        Path::new(&job.request.output_dir).join(sanitize_file_name(&catalog.title, 80))
     } else {
         PathBuf::from(&job.request.output_dir)
     };
@@ -608,7 +624,7 @@ async fn run_catalog_job(
     let path_env = managed_path(tools, app_data)?;
     let mut missing = Vec::<String>::new();
     let mut last_failure = String::new();
-    let catalog_started = std::time::SystemTime::now() - Duration::from_secs(2);
+    let name_limit = name_limit(&folder, work);
 
     for (index, track) in catalog.tracks.iter().enumerate() {
         if token.is_cancelled() {
@@ -620,7 +636,7 @@ async fn run_catalog_job(
         } else {
             format!("{} - {}", track.artist, track.title)
         };
-        let base = sanitize_file_name(&base);
+        let base = sanitize_file_name(&base, name_limit);
         let target = folder.join(format!("{base}.{extension}"));
         job.stage = format!("Track {} of {total}: {}", index + 1, track.title);
         job.progress = index as f64 / total as f64 * 100.0;
@@ -629,6 +645,7 @@ async fn run_catalog_job(
             continue;
         }
 
+        let started_at = std::time::SystemTime::now() - Duration::from_secs(2);
         // Never silently relax a known catalog duration: an unrelated live
         // version or remix must not be tagged as the requested recording.
         let mut attempts = VecDeque::from([(track.duration_seconds.filter(|d| *d > 0), false)]);
@@ -638,6 +655,8 @@ async fn run_catalog_job(
             command.args(cookie_args(settings));
             command.args([
                 "--ignore-config",
+                "--encoding",
+                "utf-8",
                 "--no-plugin-dirs",
                 "--no-exec",
                 "--no-update",
@@ -682,15 +701,16 @@ async fn run_catalog_job(
             } else {
                 format!("ytsearch1:{}", track.search_query())
             };
+            command.args(location_args(&folder, work));
             command
                 .arg("-o")
-                .arg(folder.join(format!("{}.%(ext)s", base.replace('%', "%%"))))
+                .arg(format!("{}.%(ext)s", base.replace('%', "%%")))
                 .arg("--")
                 .arg(query);
 
             let slice = 100.0 / total as f64;
             let offset = index as f64 * slice;
-            let outcome = run_streaming(command, "yt-dlp", job, database, app, token, |job, line| {
+            let outcome = run_streaming(command, "yt-dlp", job, database, app, token, &mut Vec::new(), |job, line| {
                 let Some((percent, speed, eta)) = parse_progress(line) else {
                     return false;
                 };
@@ -703,7 +723,7 @@ async fn run_catalog_job(
             if target.is_file() {
                 break;
             }
-            remove_leftovers(&folder, &base, &extension);
+            staging::clear(work);
             if !outcome.tail.trim().is_empty() {
                 last_failure = outcome.tail.clone();
             }
@@ -740,16 +760,12 @@ async fn run_catalog_job(
             if let Ok(Err(error)) =
                 tokio::task::spawn_blocking(move || tagging::write_catalog_tags(&path, &tags)).await
             {
-                log::warn!("Tagging {} failed: {error}", target.display());
+                log::warn!("Tagging a finished track failed: {error}");
             }
         }
+        finish_artwork(job, &[target], started_at).await;
     }
 
-    if job.request.embed_artwork {
-        let root = PathBuf::from(&job.request.output_dir);
-        let since = catalog_started;
-        let _ = tokio::task::spawn_blocking(move || finalize_artwork(&root, since)).await;
-    }
     if missing.len() == total {
         return Err(if last_failure.contains("ERROR:") {
             friendly_error(&last_failure)
@@ -785,61 +801,42 @@ fn artwork_args(format: &str) -> Vec<&'static str> {
     args
 }
 
+async fn finish_artwork(job: &DownloadJob, files: &[PathBuf], since: std::time::SystemTime) {
+    if !job.request.embed_artwork || files.is_empty() {
+        return;
+    }
+    let root = PathBuf::from(&job.request.output_dir);
+    let files = files.to_vec();
+    let _ = tokio::task::spawn_blocking(move || finalize_artwork(&root, &files, since)).await;
+}
+
 /// Embeds kept thumbnails where yt-dlp could not (WAV), promotes one per album
 /// folder to `cover.jpg` for players that read folder art, and removes the
-/// rest. Only images written since `since` are touched.
-fn finalize_artwork(root: &Path, since: std::time::SystemTime) {
-    let mut folders = vec![root.to_path_buf()];
-    if let Ok(entries) = std::fs::read_dir(root) {
-        folders.extend(
-            entries
-                .flatten()
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .map(|entry| entry.path()),
-        );
-    }
-    for folder in folders {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
+/// rest. Only looks next to tracks this job finished, because other jobs may be
+/// working in the same folder, and only at images written since `since`.
+fn finalize_artwork(root: &Path, files: &[PathBuf], since: std::time::SystemTime) {
+    for audio in files {
+        let image = audio.with_extension("jpg");
+        let is_new = std::fs::metadata(&image)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified >= since);
+        if !is_new || !audio.is_file() {
             continue;
-        };
-        let images: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jpg"))
-                    && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'))
-                    && std::fs::metadata(path)
-                        .and_then(|meta| meta.modified())
-                        .is_ok_and(|modified| modified >= since)
-            })
-            .collect();
-        let is_album_folder = folder != root;
-        for image in images {
-            let stem = image.with_extension("");
-            let audio = AUDIO_OUTPUTS
-                .iter()
-                .map(|ext| stem.with_extension(ext))
-                .find(|candidate| candidate.is_file());
-            let Some(audio) = audio else {
-                continue;
-            };
-            if audio.extension().is_some_and(|ext| ext == "wav")
-                && let Ok(bytes) = std::fs::read(&image)
-                && let Err(error) = tagging::embed_cover(&audio, bytes)
-            {
-                log::warn!("Embedding artwork into {} failed: {error}", audio.display());
-            }
-            let cover = folder.join("cover.jpg");
-            if is_album_folder && !cover.exists() {
-                let _ = std::fs::rename(&image, &cover);
-            } else {
-                let _ = std::fs::remove_file(&image);
-            }
+        }
+        if audio.extension().is_some_and(|ext| ext == "wav")
+            && let Ok(bytes) = std::fs::read(&image)
+            && let Err(error) = tagging::embed_cover(audio, bytes)
+        {
+            log::warn!("Embedding artwork into a WAV file failed: {error}");
+        }
+        let cover = audio.with_file_name("cover.jpg");
+        if audio.parent() != Some(root) && !cover.exists() {
+            let _ = std::fs::rename(&image, &cover);
+        } else {
+            let _ = std::fs::remove_file(&image);
         }
     }
 }
-
-const AUDIO_OUTPUTS: &[&str] = &["mp3", "flac", "opus", "m4a", "wav", "ogg"];
 
 /// YouTube intermittently refuses media requests with 403 even for a healthy
 /// toolchain; one delayed retry clears most of them.
@@ -862,21 +859,31 @@ async fn retry_pause(
     }
 }
 
-/// Removes thumbnails and partial downloads a failed attempt left next to the
-/// target, so a failed match does not litter the music folder.
-fn remove_leftovers(folder: &Path, base: &str, final_extension: &str) {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
+/// Windows tools reject paths over 260 characters. Leaves room for the longer
+/// of the final and the working folder, plus temporary suffixes.
+fn name_limit(folder: &Path, work: &Path) -> usize {
+    let longest = [folder, work]
+        .iter()
+        .map(|path| path.to_string_lossy().chars().count())
+        .max()
+        .unwrap_or_default();
+    235_usize.saturating_sub(longest).clamp(40, 150)
+}
+
+/// Where yt-dlp works and where it puts finished files. It moves a track to
+/// `home` only after conversion, tagging and artwork have all succeeded.
+fn location_args(home: &Path, work: &Path) -> [OsString; 4] {
+    let labelled = |label: &str, path: &Path| {
+        let mut value = OsString::from(label);
+        value.push(path);
+        value
     };
-    let prefix = format!("{base}.");
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(rest) = name.strip_prefix(&prefix)
-            && rest != final_extension
-        {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+    [
+        OsString::from("-P"),
+        labelled("home:", home),
+        OsString::from("-P"),
+        labelled("temp:", work),
+    ]
 }
 
 fn output_extension(format: &str) -> &str {
@@ -888,7 +895,7 @@ fn output_extension(format: &str) -> &str {
 }
 
 /// Makes a single path component that is valid on Windows, macOS, and Linux.
-fn sanitize_file_name(raw: &str) -> String {
+fn sanitize_file_name(raw: &str, limit: usize) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| match c {
@@ -897,8 +904,9 @@ fn sanitize_file_name(raw: &str) -> String {
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
-    let mut name: String = trimmed.chars().take(150).collect();
+    let shortened: String = cleaned.trim().chars().take(limit).collect();
+    // Trim after shortening: Windows drops a trailing dot or space silently.
+    let mut name = shortened.trim_end_matches(['.', ' ']).to_string();
     if name.is_empty() {
         name = "Untitled".into();
     }
@@ -986,12 +994,6 @@ fn backend_for_provider(provider: &Provider) -> Result<DownloadBackend, String> 
     }
 }
 
-fn home_directory() -> String {
-    env::var("HOME")
-        .or_else(|_| env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".into())
-}
-
 /// Browsers yt-dlp can read a cookie jar from. Anything else is rejected rather
 /// than passed through, so a stored setting can never inject a flag.
 const COOKIE_BROWSERS: &[&str] = &[
@@ -1025,6 +1027,7 @@ fn cookie_args(settings: &AppSettings) -> Vec<OsString> {
 
 fn build_download_command(
     job: &DownloadJob,
+    work: &Path,
     provider: &Provider,
     tools: &Toolchain,
     app_data: &Path,
@@ -1032,8 +1035,8 @@ fn build_download_command(
 ) -> Result<(Command, DownloadBackend), String> {
     let backend = backend_for_provider(provider)?;
     let mut command = match backend {
-        DownloadBackend::YtDlp => build_ytdlp_command(job, tools, settings)?,
-        DownloadBackend::SpotDl => build_spotdl_command(job, tools, settings)?,
+        DownloadBackend::YtDlp => build_ytdlp_command(job, work, tools, settings)?,
+        DownloadBackend::SpotDl => build_spotdl_command(job, work, tools, settings)?,
         DownloadBackend::Catalog => {
             return Err("Catalog providers are downloaded track by track".into());
         }
@@ -1044,6 +1047,7 @@ fn build_download_command(
 
 fn build_ytdlp_command(
     job: &DownloadJob,
+    work: &Path,
     tools: &Toolchain,
     settings: &AppSettings,
 ) -> Result<Command, String> {
@@ -1058,20 +1062,21 @@ fn build_ytdlp_command(
     let collection = is_collection(job);
     let template = if collection {
         if job.request.track_numbers {
-            "%(playlist_title,album)s/%(playlist_index,track_number)03d - %(title,track)s.%(ext)s"
+            "%(playlist_title,album).70s/%(playlist_index,track_number)03d - %(title,track).90s.%(ext)s"
         } else {
-            "%(playlist_title,album)s/%(title,track)s.%(ext)s"
+            "%(playlist_title,album).70s/%(title,track).90s.%(ext)s"
         }
     } else {
-        "%(title,track)s.%(ext)s"
+        "%(title,track).120s.%(ext)s"
     };
-    let output_template = Path::new(&job.request.output_dir).join(template);
     let ffmpeg_dir = ffmpeg.parent().unwrap_or(Path::new("."));
 
     let mut command = Command::new(yt_dlp);
     command.args(cookie_args(settings));
     command.args([
         "--ignore-config",
+        "--encoding",
+        "utf-8",
         "--no-plugin-dirs",
         "--no-exec",
         "--no-update",
@@ -1128,9 +1133,10 @@ fn build_ytdlp_command(
     } else {
         command.arg("--no-playlist");
     }
+    command.args(location_args(Path::new(&job.request.output_dir), work));
     command
         .arg("-o")
-        .arg(output_template)
+        .arg(template)
         .arg("--")
         .arg(&job.request.url);
     Ok(command)
@@ -1138,6 +1144,7 @@ fn build_ytdlp_command(
 
 fn build_spotdl_command(
     job: &DownloadJob,
+    work: &Path,
     tools: &Toolchain,
     settings: &AppSettings,
 ) -> Result<Command, String> {
@@ -1150,7 +1157,7 @@ fn build_spotdl_command(
     })?;
 
     let mut command = Command::new(spotdl);
-    command.args(spotdl_args(job, ffmpeg)?);
+    command.args(spotdl_args(job, work, ffmpeg)?);
     // SpotDL understands an explicit cookie file only, not a browser jar.
     if settings.cookie_mode == "file"
         && let Some(path) = settings.cookie_file.as_deref().filter(|v| !v.trim().is_empty())
@@ -1160,7 +1167,7 @@ fn build_spotdl_command(
     Ok(command)
 }
 
-fn spotdl_args(job: &DownloadJob, ffmpeg: &Path) -> Result<Vec<OsString>, String> {
+fn spotdl_args(job: &DownloadJob, work: &Path, ffmpeg: &Path) -> Result<Vec<OsString>, String> {
     let format = spotdl_format(&job.request.format)?;
     let bitrate = spotdl_bitrate(format, &job.request.quality)?;
     let template = if is_collection(job) {
@@ -1172,7 +1179,7 @@ fn spotdl_args(job: &DownloadJob, ffmpeg: &Path) -> Result<Vec<OsString>, String
     } else {
         "{title}.{output-ext}"
     };
-    let output_template = Path::new(&job.request.output_dir).join(template);
+    let output_template = work.join(template);
 
     let mut args = vec![
         OsString::from("download"),
@@ -1360,117 +1367,11 @@ fn append_bounded_tail(tail: &mut Vec<u8>, chunk: &[u8], limit: usize) {
     tail.extend_from_slice(chunk);
 }
 
-fn configure_process_tree(command: &mut Command) {
-    // This protects against early returns after spawning. Explicit cancellation
-    // still uses `terminate_process_tree` so descendants are stopped as well.
-    command.kill_on_drop(true);
-
-    #[cfg(unix)]
-    command.process_group(0);
-}
-
-async fn terminate_process_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = child.id()
-            && signal_process_group(pid, SIGTERM).is_ok()
-        {
-            let deadline = Instant::now() + Duration::from_millis(1_500);
-            loop {
-                // Reap the direct child as soon as possible while checking
-                // whether any descendant remains in its process group.
-                let _ = child.try_wait();
-                if !process_group_exists(pid) {
-                    let _ = child.wait().await;
-                    return;
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                sleep(Duration::from_millis(50)).await;
-            }
-
-            let _ = signal_process_group(pid, SIGKILL);
-            let _ = child.wait().await;
-            return;
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        let mut taskkill_succeeded = false;
-        if let Some(pid) = child.id() {
-            let mut taskkill = Command::new(windows_taskkill_path());
-            taskkill
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                // Avoid opening a console window in the desktop application.
-                .creation_flags(CREATE_NO_WINDOW);
-            taskkill_succeeded = taskkill.status().await.is_ok_and(|status| status.success());
-        }
-        if taskkill_succeeded && timeout(Duration::from_secs(5), child.wait()).await.is_ok() {
-            return;
-        }
-    }
-
-    // Fallback for an already-exited process, a failed process-group signal,
-    // or a platform without process-tree primitives.
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-}
-
-#[cfg(unix)]
-const SIGKILL: i32 = 9;
-#[cfg(unix)]
-const SIGTERM: i32 = 15;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[cfg(windows)]
-fn windows_taskkill_path() -> PathBuf {
-    env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .filter(|root| root.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("System32")
-        .join("taskkill.exe")
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    #[link_name = "kill"]
-    fn posix_kill(pid: i32, signal: i32) -> i32;
-}
-
-#[cfg(unix)]
-fn send_unix_signal(pid: i32, signal: i32) -> io::Result<()> {
-    // SAFETY: POSIX `kill` only observes the integer pid/signal values. No
-    // pointers or borrowed memory cross the FFI boundary.
-    if unsafe { posix_kill(pid, signal) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(unix)]
-fn signal_process_group(pid: u32, signal: i32) -> io::Result<()> {
-    let process_group = i32::try_from(pid)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "process id is out of range"))?;
-    send_unix_signal(-process_group, signal)
-}
-
-#[cfg(unix)]
-fn process_group_exists(pid: u32) -> bool {
-    signal_process_group(pid, 0).is_ok()
-}
-
 /// The `download:` part of a progress template selects the progress type and is
 /// not printed, so the printed line carries its own marker.
 const PROGRESS_MARKER: &str = "neku-progress|";
+/// Printed by yt-dlp with the final path once a track is completely done.
+const FILE_MARKER: &str = "neku-file|";
 const PROGRESS_TEMPLATE: &str =
     "download:neku-progress|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s";
 
@@ -1504,12 +1405,7 @@ fn clean_error(raw: &str) -> String {
         .find(|line| !line.trim().is_empty())
         .unwrap_or("The downloader exited unexpectedly")
         .trim();
-    let without_home = if let Some(home) = std::env::var_os("HOME") {
-        meaningful.replace(&home.to_string_lossy().to_string(), "~")
-    } else {
-        meaningful.to_string()
-    };
-    without_home.chars().take(500).collect()
+    redact_home(meaningful).chars().take(500).collect()
 }
 
 #[cfg(test)]
@@ -1526,13 +1422,15 @@ mod tests {
         let db = super::Database::new(root.join("jobs.db")).unwrap();
         let mut job = sample_spotify_job();
         let app = tauri::test::mock_app();
+        let mut files = Vec::new();
         let outcome = super::run_streaming(super::Command::new(&executable), "fake yt-dlp", &mut job,
-            &db, app.handle(), &super::CancellationToken::new(), |job, line| {
+            &db, app.handle(), &super::CancellationToken::new(), &mut files, |job, line| {
                 if let Some((percent, _, _)) = super::parse_progress(line) { job.progress = percent; true } else { false }
             }).await.unwrap();
         assert!(outcome.success); // yt-dlp can exit 0 despite an unavailable entry.
         assert_eq!(outcome.errors, 1);
         assert_eq!(outcome.produced, 1);
+        assert_eq!(files, [std::path::PathBuf::from("/music/test.mp3")]);
         assert_eq!(job.progress, 42.0);
         let saved = db.get_job(&job.id).unwrap().unwrap();
         assert!(saved.recent_log.iter().any(|line| line.contains("unavailable track")));
@@ -1626,29 +1524,64 @@ mod tests {
     fn parses_playlist_position_and_sanitizes_names() {
         assert_eq!(parse_item("[download] Downloading item 3 of 12"), Some((3, 12)));
         assert_eq!(parse_item("[download] 50%"), None);
-        assert_eq!(sanitize_file_name("AC/DC: Back in Black?"), "AC_DC_ Back in Black_");
-        assert_eq!(sanitize_file_name("con"), "_con");
-        assert_eq!(sanitize_file_name("  ...  "), "Untitled");
+        assert_eq!(sanitize_file_name("AC/DC: Back in Black?", 150), "AC_DC_ Back in Black_");
+        assert_eq!(sanitize_file_name("con", 150), "_con");
+        assert_eq!(sanitize_file_name("  ...  ", 150), "Untitled");
         assert_eq!(output_extension("vorbis"), "ogg");
         assert!(friendly_error("ERROR: Sign in to confirm you're not a bot").contains("cookies"));
         assert!(friendly_error("ERROR: unable to download video data: HTTP Error 403: Forbidden").contains("403"));
     }
 
     #[test]
-    fn removes_failed_attempt_leftovers_only() {
-        let dir = std::env::temp_dir().join(format!("neku-leftovers-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for name in ["A - B.jpg", "A - B.webm.part", "A - B.mp3", "A - B C.jpg"] {
-            std::fs::write(dir.join(name), b"x").unwrap();
+    fn shortened_names_do_not_end_in_a_dot_or_space() {
+        assert_eq!(sanitize_file_name("Vol. 2", 5), "Vol");
+        assert_eq!(sanitize_file_name("Привет мир", 6), "Привет");
+        let limit = name_limit(&Path::new("C:/").join("m".repeat(120)), Path::new("C:/m/.nekuloader/x"));
+        assert!(limit < 150);
+        assert_eq!(name_limit(&Path::new("C:/").join("m".repeat(400)), Path::new("x")), 40);
+    }
+
+    #[test]
+    fn artwork_is_matched_by_the_whole_title_and_only_for_own_tracks() {
+        let root = std::env::temp_dir().join(format!("neku-art-{}", uuid::Uuid::new_v4()));
+        let album = root.join("Album");
+        std::fs::create_dir_all(&album).unwrap();
+        let own = album.join("01 - Mr. Brightside.mp3");
+        for file in [&own, &album.join("02 - Other.mp3")] {
+            std::fs::write(file, b"x").unwrap();
+            std::fs::write(file.with_extension("jpg"), b"art").unwrap();
         }
-        remove_leftovers(&dir, "A - B", "mp3");
-        let mut left: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        finalize_artwork(&root, std::slice::from_ref(&own), std::time::SystemTime::UNIX_EPOCH);
+        assert!(album.join("cover.jpg").is_file());
+        assert!(!own.with_extension("jpg").exists());
+        // Another job may still need this one.
+        assert!(album.join("02 - Other.jpg").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unfinished_files_stay_out_of_the_music_folder() {
+        let mut job = sample_spotify_job();
+        job.request.provider = Provider::YouTube;
+        let tools = Toolchain {
+            yt_dlp: Some("yt-dlp".into()),
+            ffmpeg: Some("/tools/ffmpeg".into()),
+            ffprobe: None,
+            spotdl: None,
+            js_runtime: None,
+        };
+        let settings = AppSettings::defaults("/home/neku");
+        let command = build_ytdlp_command(&job, Path::new("/tmp/music/.nekuloader/x"), &tools, &settings).unwrap();
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|value| value.to_string_lossy().into_owned())
             .collect();
-        left.sort();
-        assert_eq!(left, ["A - B C.jpg", "A - B.mp3"]);
-        let _ = std::fs::remove_dir_all(dir);
+        assert!(args.contains(&"home:/tmp/music".to_string()));
+        assert!(args.contains(&"temp:/tmp/music/.nekuloader/x".to_string()));
+        // yt-dlp ignores both folders when the template is an absolute path.
+        assert_eq!(args[args.len() - 3], "%(title,track).120s.%(ext)s");
+        assert_eq!(argument_value(&args, "--encoding"), Some("utf-8"));
     }
 
     #[test]
@@ -1670,7 +1603,7 @@ mod tests {
         job.request.quality = "320".into();
         let ffmpeg = Path::new("/opt/Neku Tools/ffmpeg");
 
-        let args = spotdl_args(&job, ffmpeg).unwrap();
+        let args = spotdl_args(&job, Path::new("/tmp/Neku music;safe/.nekuloader/x"), ffmpeg).unwrap();
         let args: Vec<String> = args
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -1690,7 +1623,7 @@ mod tests {
         );
         assert_eq!(
             argument_value(&args, "--output").map(|value| value.replace('\\', "/")),
-            Some("/tmp/Neku music;safe/{list-name}/{list-position} - {title}.{output-ext}".into())
+            Some("/tmp/Neku music;safe/.nekuloader/x/{list-name}/{list-position} - {title}.{output-ext}".into())
         );
         assert!(!args.iter().any(|argument| argument == "--audio-format"));
     }
@@ -1699,7 +1632,7 @@ mod tests {
     fn rejects_alac_before_constructing_a_spotify_command() {
         let mut job = sample_spotify_job();
         job.request.format = "alac".into();
-        let error = spotdl_args(&job, Path::new("/tools/ffmpeg")).unwrap_err();
+        let error = spotdl_args(&job, Path::new("/work"), Path::new("/tools/ffmpeg")).unwrap_err();
         assert!(error.contains("ALAC"));
     }
 
@@ -1739,57 +1672,6 @@ mod tests {
             updated_at: now,
             recent_log: Vec::new(),
             unavailable_tracks: 0,
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn cancellation_terminates_the_descendant_process_group() {
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "sleep 30 & echo $!; wait"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        configure_process_tree(&mut command);
-
-        let mut child = command.spawn().expect("spawn process tree fixture");
-        let child_pid = child.id().expect("fixture child pid");
-        let stdout = child.stdout.take().expect("fixture stdout");
-        let mut lines = BufReader::new(stdout).lines();
-        let descendant_pid: i32 = timeout(Duration::from_secs(2), lines.next_line())
-            .await
-            .expect("fixture printed descendant pid")
-            .expect("read descendant pid")
-            .expect("descendant pid line")
-            .trim()
-            .parse()
-            .expect("numeric descendant pid");
-
-        assert_ne!(descendant_pid, child_pid as i32);
-        assert!(unix_process_exists(descendant_pid));
-
-        terminate_process_tree(&mut child).await;
-
-        for _ in 0..20 {
-            if !unix_process_exists(descendant_pid) {
-                return;
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            !unix_process_exists(descendant_pid),
-            "descendant process {descendant_pid} survived cancellation"
-        );
-    }
-
-    #[cfg(unix)]
-    fn unix_process_exists(pid: i32) -> bool {
-        match send_unix_signal(pid, 0) {
-            Ok(()) => true,
-            // ESRCH is 3 on the Unix targets supported by Tauri (macOS and
-            // Linux). Other failures, such as EPERM, still mean it exists.
-            Err(error) => error.raw_os_error() != Some(3),
         }
     }
 }

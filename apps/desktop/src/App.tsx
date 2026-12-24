@@ -19,13 +19,15 @@ import * as api from "./lib/api";
 import { errorMessage } from "./lib/formats";
 import { playSound } from "./lib/sound";
 import { ThemeProvider } from "./theme/ThemeProvider";
-import { LanguageProvider, translate } from "./lib/i18n";
+import { LanguageProvider, systemLanguage, translate } from "./lib/i18n";
+import { findUpdate, type AppUpdate } from "./lib/update";
 import type {
   AppSettings,
   BootstrapResponse,
   CustomThemeColors,
   DownloadJob,
   HistoryEntry,
+  InstallState,
   JobStatus,
   LibraryTrack,
   ToolInfo,
@@ -59,6 +61,8 @@ export default function App() {
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [tools, setTools] = useState<ToolInfo[]>([]);
+  const [install, setInstall] = useState<InstallState>({ phase: "idle", message: "" });
+  const [update, setUpdate] = useState<AppUpdate>();
   const [customThemes, setCustomThemes] = useState<CustomThemeColors[]>([]);
   const [logs, setLogs] = useState<Record<string, string[]>>({});
 
@@ -70,22 +74,32 @@ export default function App() {
 
   const [toasts, setToasts] = useState<Toast[]>([]);
   const previousStatuses = useRef(new Map<string, JobStatus>());
+  /** For event handlers, which must not re-subscribe on every settings change. */
+  const currentSettings = useRef(settings);
+  currentSettings.current = settings;
+
+  const dismiss = useCallback(
+    (id: number) => setToasts((current) => current.filter((item) => item.id !== id)),
+    [],
+  );
 
   const toast = useCallback((message: string, tone: Toast["tone"] = "info") => {
     const id = Date.now() + Math.random();
     setToasts((current) => [...current, { id, tone, message }]);
-    window.setTimeout(
-      () => setToasts((current) => current.filter((item) => item.id !== id)),
-      3800,
-    );
-  }, []);
+    window.setTimeout(() => dismiss(id), tone === "error" ? 15_000 : 3_800);
+  }, [dismiss]);
 
   useEffect(() => {
     api
       .bootstrap()
       .then((result) => {
+        const settings = result.firstRun
+          ? { ...result.settings, language: systemLanguage() }
+          : result.settings;
+        if (result.firstRun) void api.saveSettings(settings).catch(() => undefined);
         setBoot(result);
-        setSettings(result.settings);
+        setSettings(settings);
+        if (result.installing) setInstall({ phase: "installing", message: "" });
         setJobs(result.jobs);
         setHistory(result.history);
         setTools(result.tools);
@@ -100,6 +114,13 @@ export default function App() {
         }
         if (result.settings.checkToolUpdates && api.isTauri()) {
           void api.refreshTools().then(setTools).catch(() => undefined);
+          void findUpdate(result.version)
+            .then((found) => {
+              if (!found) return;
+              setUpdate(found);
+              toast(`NekuLoader ${found.version} is available: Settings → About.`);
+            })
+            .catch(() => undefined);
         }
       })
       .catch((error) => setBootError(errorMessage(error)));
@@ -112,7 +133,12 @@ export default function App() {
       .onJobUpdate((job) => {
         const previous = previousStatuses.current.get(job.id);
         previousStatuses.current.set(job.id, job.status);
-        setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
+        setJobs((current) =>
+          current.some((item) => item.id === job.id)
+            ? current.map((item) => (item.id === job.id ? job : item))
+            : [job, ...current],
+        );
+        const settings = currentSettings.current;
         if (previous === job.status || !settings) return;
         if (job.status === "downloading") {
           playSound("started", settings.soundEnabled, settings.soundVolume);
@@ -120,7 +146,7 @@ export default function App() {
         if (job.status === "completed") {
           playSound("complete", settings.soundEnabled, settings.soundVolume);
           const message = job.unavailableTracks
-            ? `${job.title}: ${job.stage}`
+            ? `${job.title}: ${translate(settings.language, job.stage)}`
             : `${job.title} ${translate(settings.language, "toast.ready")}`;
           toast(message, job.unavailableTracks ? "info" : "success");
           if (settings.trayNotifications) void api.notifyDownload(message).catch(() => undefined);
@@ -132,7 +158,7 @@ export default function App() {
         }
         if (job.status === "failed") {
           playSound("failed", settings.soundEnabled, settings.soundVolume);
-          const message = job.error || `${job.title} failed.`;
+          const message = translate(settings.language, job.error || `${job.title} failed.`);
           toast(message, "error");
           if (settings.trayNotifications) void api.notifyDownload(message).catch(() => undefined);
         }
@@ -142,7 +168,52 @@ export default function App() {
         else unsubscribe = stop;
       }).catch(() => undefined);
     return () => { disposed = true; unsubscribe?.(); };
-  }, [settings, toast]);
+  }, [toast]);
+
+  const installComponents = useCallback(async () => {
+    setInstall({ phase: "installing", message: "" });
+    try {
+      setTools(await api.installComponents());
+      setInstall({ phase: "success", message: "ui.44" });
+      toast("ui.45", "success");
+    } catch (error) {
+      setInstall({ phase: "error", message: errorMessage(error) });
+      toast(errorMessage(error), "error");
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    const stops: Array<() => void> = [];
+    let disposed = false;
+    const keep = (stop: () => void) => {
+      if (disposed) stop();
+      else stops.push(stop);
+    };
+    void api
+      .onToolProgress((progress) =>
+        setInstall((current) => (current.phase === "installing" ? { ...current, progress } : current)),
+      )
+      .then(keep)
+      .catch(() => undefined);
+    // Settles an installation that was started before the window was reloaded.
+    void api
+      .onToolsFinished((error) => {
+        setInstall((current) =>
+          current.phase !== "installing"
+            ? current
+            : error
+              ? { phase: "error", message: error }
+              : { phase: "success", message: "ui.44" },
+        );
+        void api.refreshTools().then(setTools).catch(() => undefined);
+      })
+      .then(keep)
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      stops.forEach((stop) => stop());
+    };
+  }, []);
 
   useEffect(() => {
     let unsubscribe: (() => void) | undefined;
@@ -193,10 +264,10 @@ export default function App() {
     return (
       <div className="splash">
         <AsciiArt frameSet={catSleepFrames} playing={false} label="Neku" />
-        <h1>NekuLoader could not start</h1>
+        <h1>{translate(systemLanguage(), "NekuLoader could not start")}</h1>
         <p className="splash__error">{bootError}</p>
         <button type="button" className="button button--primary" onClick={() => location.reload()}>
-          Try again
+          {translate(systemLanguage(), "Try again")}
         </button>
       </div>
     );
@@ -206,7 +277,7 @@ export default function App() {
     return (
       <div className="splash">
         <AsciiArt frameSet={wordmarkFrames} className="ascii--reveal" label="NekuLoader" />
-        <p className="muted">Starting…</p>
+        <p className="muted">{translate(systemLanguage(), "Starting…")}</p>
       </div>
     );
   }
@@ -261,6 +332,9 @@ export default function App() {
       content: (
         <DownloadView
           settings={settings}
+          toolsReady={!tools.some((tool) => tool.required && !tool.installed)}
+          install={install}
+          onInstall={() => void installComponents()}
           onSettings={setSettings}
           toast={toast}
           onQueued={(job, start) => {
@@ -316,8 +390,25 @@ export default function App() {
                 wide={overlay === "settings" || overlay === "devices"}
                 onClose={() => setOverlay(null)}
               >
-                {overlay === "queue" && <QueueView jobs={jobs} logs={logs} toast={toast} />}
-                {overlay === "history" && <HistoryView history={history} />}
+                {overlay === "queue" && (
+                  <QueueView
+                    jobs={jobs}
+                    logs={logs}
+                    onRemoved={(id) => setJobs((current) => current.filter((job) => job.id !== id))}
+                    toast={toast}
+                  />
+                )}
+                {overlay === "history" && (
+                  <HistoryView
+                    history={history}
+                    onClear={() =>
+                      void api
+                        .clearHistory()
+                        .then(setHistory)
+                        .catch((error) => toast(errorMessage(error), "error"))
+                    }
+                  />
+                )}
                 {overlay === "devices" && <DevicesView tracks={tracks} toast={toast} />}
                 {overlay === "settings" && (
                   <SettingsView
@@ -327,6 +418,10 @@ export default function App() {
                     version={boot.version}
                     isWindows={boot.isWindows}
                     activeDownloads={activeCount}
+                    install={install}
+                    onInstall={() => void installComponents()}
+                    update={update}
+                    onUpdate={setUpdate}
                     onSettings={setSettings}
                     onTools={setTools}
                     onCustomThemes={setCustomThemes}
@@ -345,7 +440,10 @@ export default function App() {
               <span aria-hidden="true">
                 {item.tone === "success" ? "✓" : item.tone === "error" ? "✕" : "›"}
               </span>
-              <span>{catMode(item.message, settings.catMode)}</span>
+              <span>{catMode(tr(item.message), settings.catMode && item.tone !== "error")}</span>
+              <button type="button" className="toast__close" aria-label={tr("Close")} onClick={() => dismiss(item.id)}>
+                ✕
+              </button>
             </div>
           ))}
         </div>

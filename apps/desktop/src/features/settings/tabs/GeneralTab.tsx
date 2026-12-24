@@ -48,7 +48,7 @@ export function GeneralTab({
           </span>
           <select
             value={draft.language}
-            onChange={(event) => onEdit({ language: event.target.value })}
+            onChange={(event) => void onApply({ language: event.target.value })}
           >
             {LANGUAGES.map((language) => (
               <option key={language} value={language}>
@@ -156,7 +156,7 @@ export function GeneralTab({
                 <button
                   type="button"
                   className="icon-button"
-                  aria-label={`Remove ${folder}`}
+                  aria-label={t("Remove {0}", folder)}
                   onClick={() =>
                     void applyAndRescan({
                       musicFolders: draft.musicFolders.filter(

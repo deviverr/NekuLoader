@@ -56,6 +56,8 @@ export function bootstrapFixture(
     legacyImported: false,
     version: "3.2.0-alpha.1",
     isWindows: false,
+    firstRun: false,
+    installing: false,
     playback: {
       queueTrackIds: [],
       currentIndex: null,

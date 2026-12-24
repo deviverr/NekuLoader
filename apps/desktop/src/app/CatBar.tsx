@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useT } from "../lib/i18n";
 import { useTheme } from "../theme/ThemeProvider";
 import { PixelCat } from "./PixelCat";
 
@@ -16,6 +17,7 @@ function savedPosition() {
 
 /** A cat perched on the player; click to pet or drag along the edge. */
 export function CatBar({ running }: { running: boolean }) {
+  const t = useT();
   const { motionScale } = useTheme();
   const strip = useRef<HTMLDivElement>(null);
   const drag = useRef<{ pointer: number; x: number; offset: number; moved: boolean } | null>(null);
@@ -53,9 +55,9 @@ export function CatBar({ running }: { running: boolean }) {
         type="button"
         className={`catbar__travel${dragging ? " catbar__travel--dragging" : ""}`}
         style={{ left: `calc(${offset}% - ${offset / 100 * CAT_WIDTH}px)` }}
-        aria-label="Pet Neku"
+        aria-label={t("Pet Neku")}
         aria-describedby="cat-instructions"
-        title="Click to pet · drag to move · arrow keys to move"
+        title={t("Click to pet · drag to move · arrow keys to move")}
         onPointerDown={(event) => {
           if (event.button !== 0 || drag.current) return;
           suppressClick.current = false;
@@ -91,7 +93,7 @@ export function CatBar({ running }: { running: boolean }) {
         {petted && <span key={petCount} className="catbar__heart" aria-hidden="true">♥</span>}
       </button>
       <span id="cat-instructions" className="sr-only">Click or press Enter to pet. Drag, or use left and right arrow keys, to move along the player.</span>
-      <span className="sr-only" role="status">{petted ? "Neku is purring." : ""}</span>
+      <span className="sr-only" role="status">{petted ? t("Neku is purring.") : ""}</span>
     </div>
   );
 }

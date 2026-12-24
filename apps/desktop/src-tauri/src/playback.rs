@@ -34,7 +34,9 @@ pub fn authorize_path(candidate: &Path, roots: &[PathBuf]) -> Result<PathBuf, St
     if !permitted {
         return Err("That file is outside your music folders".into());
     }
-    Ok(resolved)
+    // On Windows `canonicalize` answers `\\?\D:\…`, which adb and other
+    // programs do not accept. The plain form names the same file.
+    Ok(dunce::simplified(&resolved).to_path_buf())
 }
 
 #[cfg(test)]
@@ -53,7 +55,7 @@ mod tests {
     fn accepts_a_file_inside_the_library() {
         let root = fixture();
         let track = root.join("album").join("track.mp3");
-        assert!(authorize_path(&track, &[root.clone()]).is_ok());
+        assert!(authorize_path(&track, std::slice::from_ref(&root)).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -61,7 +63,7 @@ mod tests {
     fn rejects_traversal_outside_the_library() {
         let root = fixture();
         let outside = root.join("album").join("..").join("..").join("etc");
-        assert!(authorize_path(&outside, &[root.clone()]).is_err());
+        assert!(authorize_path(&outside, std::slice::from_ref(&root)).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -69,7 +71,7 @@ mod tests {
     fn rejects_directories() {
         let root = fixture();
         let directory = root.join("album");
-        assert!(authorize_path(&directory, &[root.clone()]).is_err());
+        assert!(authorize_path(&directory, std::slice::from_ref(&root)).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -77,7 +79,7 @@ mod tests {
     fn rejects_missing_files() {
         let root = fixture();
         let missing = root.join("album").join("nope.mp3");
-        assert!(authorize_path(&missing, &[root.clone()]).is_err());
+        assert!(authorize_path(&missing, std::slice::from_ref(&root)).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

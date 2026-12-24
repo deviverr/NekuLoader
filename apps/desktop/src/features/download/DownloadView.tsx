@@ -10,15 +10,15 @@ import type {
   AppSettings,
   DownloadJob,
   DownloadRequest,
+  InstallState,
   MediaPreview,
   SourceDetection,
 } from "../../types";
+import { InstallProgress } from "../settings/InstallProgress";
 import "./download.css";
 
-/**
- * Pulls the link out of pasted share text ("Listen on Deezer: https://…") and
- * keeps only the last one when two links were pasted back to back.
- */
+const ALAC_NOTE = "ALAC is not supported by SpotDL. Choose FLAC or M4A for this Spotify link.";
+
 /** "open.spotify.com/album/4aw…" — enough to recognise, short enough to fit. */
 function shortLink(link: string): string {
   try {
@@ -30,6 +30,10 @@ function shortLink(link: string): string {
   }
 }
 
+/**
+ * Pulls the link out of pasted share text ("Listen on Deezer: https://…") and
+ * keeps only the last one when two links were pasted back to back.
+ */
 export function extractLink(raw: string): string {
   const text = raw.trim();
   const starts = [...text.matchAll(/https?:\/\//gi)].map((match) => match.index ?? 0);
@@ -40,11 +44,18 @@ export function extractLink(raw: string): string {
 
 export function DownloadView({
   settings,
+  toolsReady = true,
+  install,
+  onInstall,
   onSettings,
   onQueued,
   toast,
 }: {
   settings: AppSettings;
+  /** Whether everything a download needs is installed. */
+  toolsReady?: boolean;
+  install?: InstallState;
+  onInstall?: () => void;
   onSettings: (value: AppSettings) => void;
   onQueued: (job: DownloadJob, start: boolean) => void;
   toast: (message: string, tone?: "success" | "error" | "info") => void;
@@ -54,7 +65,6 @@ export function DownloadView({
   const [preview, setPreview] = useState<MediaPreview>();
   const [resolving, setResolving] = useState(false);
   const [error, setError] = useState("");
-  const [format, setFormat] = useState(settings.defaultFormat);
   const [submitting, setSubmitting] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [clipboardLink, setClipboardLink] = useState<string>();
@@ -87,6 +97,7 @@ export function DownloadView({
       if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "v") return;
       const target = event.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+      if (document.querySelector('[role="dialog"]')) return;
       event.preventDefault();
       try {
         setUrl(extractLink(await api.readClipboard()));
@@ -133,14 +144,16 @@ export function DownloadView({
       stale = true;
       window.clearTimeout(timer);
     };
-  }, [url, settings.soundEnabled, settings.soundVolume]);
+    // Freshly installed components can say more about the same link.
+  }, [url, toolsReady, settings.soundEnabled, settings.soundVolume]);
 
-  const selected = formatFor(format);
+  const selected = formatFor(settings.defaultFormat);
+  const format = selected.value;
   const provider = preview?.provider ?? detection?.provider ?? "unknown";
   const capability = api.providerCapability(provider);
   // SpotDL cannot emit ALAC, so that pairing is blocked rather than failed late.
   const spotifyAlac = provider === "spotify" && format === "alac";
-  const canSubmit = !resolving && capability.canDownload && !spotifyAlac;
+  const canSubmit = toolsReady && !resolving && capability.canDownload && !spotifyAlac;
 
   async function persist(next: AppSettings) {
     const previous = settings;
@@ -149,7 +162,7 @@ export function DownloadView({
       onSettings(await api.saveSettings(next));
     } catch (reason) {
       onSettings(previous);
-      toast(`Could not save: ${errorMessage(reason)}`, "error");
+      toast(errorMessage(reason), "error");
     }
   }
 
@@ -226,14 +239,14 @@ export function DownloadView({
                 if (event.key === "Escape") setUrl("");
               }}
               placeholder={t("composer.placeholder")}
-              aria-label="Music link"
+              aria-label={t("Music link")}
               spellCheck={false}
             />
             {url && (
               <button
                 type="button"
                 className="icon-button"
-                aria-label="Clear link"
+                aria-label={t("Clear link")}
                 onClick={() => setUrl("")}
               >
                 ✕
@@ -249,20 +262,20 @@ export function DownloadView({
                 setClipboardLink(undefined);
               }}
             >
-              <span className="clipboard-chip__key">⌘V</span>
+              <span className="clipboard-chip__key">{api.pasteShortcut}</span>
               <span className="clipboard-chip__text">
                 {t("composer.clipboard")} <b>{shortLink(clipboardLink)}</b>
               </span>
             </button>
           )}
           {!url && !clipboardLink && (
-            <p className="composer__hint">{t("composer.hint")}</p>
+            <p className="composer__hint">{t("composer.hint", api.pasteShortcut)}</p>
           )}
         </div>
 
         <p className="composer__status" aria-live="polite">
           {resolving && t("composer.reading")}
-          {!resolving && error && <span className="composer__error">{error}</span>}
+          {!resolving && error && <span className="composer__error">{t(error)}</span>}
           {!resolving && !error && detection?.supported && (
             <>
               {api.providerLabel(detection.provider)} · {t(`kind.${detection.mediaKind}`)} ·{" "}
@@ -272,27 +285,45 @@ export function DownloadView({
         </p>
       </div>
 
+      {!toolsReady && onInstall && (
+        <Panel>
+          {install?.phase === "installing" ? (
+            <InstallProgress install={install} />
+          ) : (
+            <div className="component-action">
+              <p className="muted">
+                {t("Downloads need a few helper programs (about 320 MB). Install them once and you are ready.")}
+              </p>
+              <button type="button" className="button button--primary" onClick={onInstall}>
+                {t("ui.55")}
+              </button>
+            </div>
+          )}
+          {install?.phase === "error" && <Notice tone="error">{t(install.message)}</Notice>}
+        </Panel>
+      )}
+
       {preview ? (
         <div className="download-grid">
           <Panel>
-            <SectionHeading eyebrow={preview.mediaKind} title={preview.title} />
-            <p className="preview__artist">{preview.artist}</p>
+            <SectionHeading eyebrow={t(`kind.${preview.mediaKind}`)} title={preview.title} />
+            <p className="preview__artist">{t(preview.artist)}</p>
             {preview.album && <p className="muted">{preview.album}</p>}
             {preview.trackCount ? (
               <p className="muted">
                 {preview.trackCount} {preview.trackCount === 1 ? t("download.track") : t("download.tracks")}
               </p>
             ) : null}
-            {!capability.canDownload && <Notice tone="warning">{capability.description}</Notice>}
+            {!capability.canDownload && <Notice tone="warning">{t(capability.description)}</Notice>}
             {capability.canDownload && provider === "spotify" && (
-              <Notice tone="info">{capability.description}</Notice>
+              <Notice tone="info">{t(capability.description)}</Notice>
             )}
-            {preview.warning && <Notice tone="warning">{preview.warning}</Notice>}
+            {preview.warning && toolsReady && <Notice tone="warning">{t(preview.warning)}</Notice>}
           </Panel>
 
           <Panel>
             <SectionHeading eyebrow={t("download.output")} title={t("download.setup")} />
-            <div className="format-grid" role="group" aria-label="Audio format">
+            <div className="format-grid" role="group" aria-label={t("Audio format")}>
               {formatOptions.map((option) => {
                 const blocked = provider === "spotify" && option.value === "alac";
                 return (
@@ -300,17 +331,17 @@ export function DownloadView({
                     key={option.value}
                     type="button"
                     disabled={!capability.canDownload || blocked}
-                    title={blocked ? "SpotDL cannot produce ALAC; choose FLAC or M4A" : undefined}
+                    title={blocked ? t(ALAC_NOTE) : undefined}
                     className={
                       format === option.value ? "format format--active" : "format"
                     }
                     onClick={() => {
-                      setFormat(option.value);
+                      void persist({ ...settings, defaultFormat: option.value, defaultQuality: option.quality });
                       playSound("format", settings.soundEnabled, settings.soundVolume, option.value);
                     }}
                   >
                     <strong>{option.label}</strong>
-                    <small>{option.detail}</small>
+                    <small>{t(option.detail)}</small>
                   </button>
                 );
               })}
@@ -318,16 +349,14 @@ export function DownloadView({
 
             {spotifyAlac && (
               <Notice tone="warning">
-                ALAC is not supported by SpotDL. Choose FLAC or M4A for this Spotify link.
+                {t(ALAC_NOTE)}
               </Notice>
             )}
 
             <p className="muted quality-note">
-              {t("download.formatNote").replace(/\.$/, "")}
-              {format === "flac"
-                ? "; FLAC avoids another lossy encode but does not upgrade the source"
-                : ""}
-              .
+              {t("download.formatNote")}
+              {format === "flac" &&
+                ` ${t("FLAC avoids another lossy encode but does not upgrade the source.")}`}
             </p>
 
             <button
@@ -376,9 +405,9 @@ export function DownloadView({
                 onClick={() => void queue(true)}
               >
                 {!capability.canDownload
-                  ? "Unavailable"
+                  ? t("Unavailable")
                   : spotifyAlac
-                    ? "Choose another format"
+                    ? t("Choose another format")
                     : t("download.now")}
               </button>
             </div>

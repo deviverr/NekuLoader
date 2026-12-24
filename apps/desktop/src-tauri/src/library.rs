@@ -23,7 +23,15 @@ const SKIP_DIRECTORIES: &[&str] = &[
     "Windows",
     "Program Files",
     "Program Files (x86)",
+    "$RECYCLE.BIN",
+    "System Volume Information",
 ];
+
+fn is_skipped(name: &str) -> bool {
+    SKIP_DIRECTORIES
+        .iter()
+        .any(|skipped| skipped.eq_ignore_ascii_case(name))
+}
 
 /// Scans every configured root, de-duplicating tracks that appear under more
 /// than one of them (a music folder nested inside the download folder, say).
@@ -64,18 +72,22 @@ pub fn scan(root: &Path) -> Result<Vec<LibraryTrack>, String> {
         return Err(format!("{} is not a folder", root.display()));
     }
 
-    let root = root
-        .canonicalize()
+    let root = dunce::canonicalize(root)
         .map_err(|error| format!("Could not open the library folder: {error}"))?;
+    fs::read_dir(&root).map_err(|error| format!("Could not read {}: {error}", root.display()))?;
     let mut pending = vec![root];
     let mut tracks = Vec::new();
 
     while let Some(directory) = pending.pop() {
-        let entries = fs::read_dir(&directory)
-            .map_err(|error| format!("Could not read {}: {error}", directory.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| error.to_string())?;
-            let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        // A drive root always contains folders the user may not open. They are
+        // skipped instead of hiding the music in all the others.
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             if file_type.is_symlink() {
                 continue;
             }
@@ -84,7 +96,7 @@ pub fn scan(root: &Path) -> Result<Vec<LibraryTrack>, String> {
                 let name = name.to_string_lossy();
                 // Hidden and system directories are skipped so a wide scan does
                 // not spend its time in caches and application bundles.
-                if name.starts_with('.') || SKIP_DIRECTORIES.contains(&name.as_ref()) {
+                if name.starts_with('.') || is_skipped(&name) {
                     continue;
                 }
                 pending.push(entry.path());
@@ -101,7 +113,9 @@ pub fn scan(root: &Path) -> Result<Vec<LibraryTrack>, String> {
             }
 
             let path = entry.path();
-            let metadata = entry.metadata().map_err(|error| error.to_string())?;
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
             let modified_at = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
 
             // Embedded tags win; the filename and parent folder remain the
@@ -176,6 +190,10 @@ mod tests {
         fs::create_dir_all(&album).unwrap();
         fs::write(album.join("01 - Mycelium Eyes.flac"), b"audio fixture").unwrap();
         fs::write(album.join("cover.jpg"), b"image fixture").unwrap();
+        for skipped in ["$Recycle.Bin", ".nekuloader"] {
+            fs::create_dir_all(root.join(skipped)).unwrap();
+            fs::write(root.join(skipped).join("deleted.mp3"), b"not shown").unwrap();
+        }
         fs::write(album.join("._01 - Mycelium Eyes.flac"), b"appledouble").unwrap();
 
         let tracks = scan(&root).unwrap();
@@ -183,6 +201,7 @@ mod tests {
         assert_eq!(tracks[0].title, "01 - Mycelium Eyes");
         assert_eq!(tracks[0].album, "Asterism");
         assert_eq!(tracks[0].format, "FLAC");
+        assert!(!tracks[0].path.starts_with(r"\\?\"));
 
         fs::remove_dir_all(root).unwrap();
     }

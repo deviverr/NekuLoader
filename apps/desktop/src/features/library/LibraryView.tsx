@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useT } from "../../lib/i18n";
 import { Empty, IconButton, Notice, Panel, SectionHeading } from "../../components";
 import * as api from "../../lib/api";
-import { formatBytes, formatDuration } from "../../lib/formats";
+import { errorMessage, formatBytes, formatDuration } from "../../lib/formats";
 import { usePlayer } from "../player/PlayerProvider";
 import { invalidateArtwork, useArtwork } from "../player/useArtwork";
 import type { LibraryTrack } from "../../types";
@@ -46,7 +46,7 @@ export function LibraryView({
       setRepairNote(`${t("library.coversFixed")} ${fixed}`);
       onRescan();
     } catch (reason) {
-      setRepairNote(String(reason));
+      setRepairNote(t(errorMessage(reason)));
     } finally {
       setRepair(null);
     }
@@ -81,7 +81,7 @@ export function LibraryView({
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder={t("library.search")}
-              aria-label="Search library"
+              aria-label={t("Search library")}
             />
           </div>
           <button type="button" className="button" onClick={onRescan} disabled={scanning}>
@@ -91,7 +91,7 @@ export function LibraryView({
             type="button"
             className="button"
             disabled={visible.length === 0 || repair !== null}
-            title="Downloads square cover art again from each track's source and embeds it (WAV and FLAC included)."
+            title={t("Downloads square cover art again from each track's source and embeds it (WAV and FLAC included).")}
             onClick={() => void fixCovers()}
           >
             {repair
@@ -112,31 +112,31 @@ export function LibraryView({
 
       <Panel>
         <SectionHeading
-          eyebrow="Local collection"
+          eyebrow={t("Local collection")}
           title={t("library.title")}
           aside={
             <span className="muted">
-              {query ? `${visible.length} of ${tracks.length}` : tracks.length} item
-              {tracks.length === 1 ? "" : "s"}
+              {query ? t("{0} of {1}", visible.length, tracks.length) : tracks.length}{" "}
+              {tracks.length === 1 ? t("download.track") : t("download.tracks")}
             </span>
           }
         />
 
-        {error && <Notice tone="error">{error}</Notice>}
+        {error && <Notice tone="error">{t(error)}</Notice>}
 
         {!error && visible.length === 0 ? (
           <Empty
             title={
               query
-                ? "No tracks match that search"
+                ? t("No tracks match that search")
                 : scanning
-                  ? "Scanning your music folder"
-                  : "No audio files found"
+                  ? t("Scanning your music folder")
+                  : t("No audio files found")
             }
             text={
               query
-                ? "Try a title, artist, album, or format."
-                : "Download music, or point Settings at a different folder and rescan."
+                ? t("Try a title, artist, album, or format.")
+                : t("Download music, or point Settings at a different folder and rescan.")
             }
           />
         ) : (
@@ -169,11 +169,12 @@ function TrackRow({
   playing: boolean;
   onPlay: () => void;
 }) {
+  const t = useT();
   const cover = useArtwork(track.path, track.hasArtwork ?? true);
 
   return (
     <div className={active ? "track track--active" : "track"}>
-      <button type="button" className="track__play" aria-label={`${active && playing ? "Pause" : "Play"} ${track.title}`} onClick={onPlay}>
+      <button type="button" className="track__play" aria-label={t(active && playing ? "Pause {0}" : "Play {0}", track.title)} onClick={onPlay}>
         <span className="track__thumb">
           {cover ? <img src={cover} alt="" /> : <span aria-hidden="true">♪</span>}
         </span>
@@ -185,14 +186,14 @@ function TrackRow({
       <div className="track__meta">
         <strong title={track.title}>{track.title}</strong>
         <small title={track.path}>
-          {[track.artist, track.album].filter(Boolean).join(" · ") || "Local audio"}
+          {[track.artist, track.album].filter(Boolean).join(" · ") || t("Local audio")}
         </small>
       </div>
 
       <span className="track__badge">{track.format}</span>
       <span className="track__duration">{formatDuration(track.durationSeconds)}</span>
       <span className="track__size">{formatBytes(track.sizeBytes)}</span>
-      <IconButton glyph="⌂" label={`Reveal ${track.title}`} onClick={() => void api.reveal(track.path)} />
+      <IconButton glyph="⌂" label={t("Show {0} in folder", track.title)} onClick={() => void api.reveal(track.path)} />
     </div>
   );
 }

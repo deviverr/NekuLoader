@@ -90,8 +90,9 @@ pub fn is_short_link(host: &str) -> bool {
 }
 
 /// [`detect`], but short share links are first followed to their canonical
-/// URL. Every redirect hop is re-validated, so a share link cannot be used to
-/// reach a private-network address.
+/// URL. Only the share hosts themselves are ever contacted: a redirect to any
+/// other site ends the lookup, so a link cannot be used to reach an address on
+/// the local network.
 pub async fn detect_resolved(raw_url: &str) -> Result<SourceDetection, String> {
     let first = detect(raw_url)?;
     if !is_short_link(&first.host) {
@@ -107,7 +108,12 @@ pub async fn detect_resolved(raw_url: &str) -> Result<SourceDetection, String> {
                     // Reached a canonical provider URL; no need to load it.
                     attempt.stop()
                 }
-                Ok(_) => attempt.follow(),
+                Ok(detection)
+                    if is_short_link(&detection.host) && attempt.url().scheme() == "https" =>
+                {
+                    attempt.follow()
+                }
+                Ok(_) => attempt.stop(),
                 Err(error) => attempt.error(error),
             }
         }))

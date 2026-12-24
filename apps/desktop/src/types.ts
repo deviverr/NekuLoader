@@ -186,6 +186,21 @@ export interface ToolInfo {
   status: string;
 }
 
+/** Download of one helper program while components are installed. */
+export interface ToolProgress {
+  file: string;
+  downloaded: number;
+  total: number;
+}
+
+export type InstallPhase = "idle" | "installing" | "success" | "error";
+
+export interface InstallState {
+  phase: InstallPhase;
+  message: string;
+  progress?: ToolProgress;
+}
+
 export interface HistoryEntry {
   id: number;
   legacyText?: string;
@@ -218,6 +233,10 @@ export interface BootstrapResponse {
   version: string;
   /** Lets Settings explain, rather than hide, the Windows-only folder icons. */
   isWindows: boolean;
+  /** Nothing was ever saved, so defaults such as the language can still be picked. */
+  firstRun: boolean;
+  /** Components are being installed; true after the window was reloaded mid-way. */
+  installing: boolean;
   playback: PlaybackState;
   customThemes: CustomThemeColors[];
 }

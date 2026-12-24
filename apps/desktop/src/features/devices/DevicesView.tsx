@@ -150,7 +150,7 @@ function AndroidPanel({
           }
         />
 
-        {error && <Notice tone="error">{error}</Notice>}
+        {error && <Notice tone="error">{t(error)}</Notice>}
 
         {devices.length === 0 ? (
           <Empty title={t("ui.131")} text={t("ui.132")} />

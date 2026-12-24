@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { useT } from "../lib/i18n";
 import type { JobStatus } from "../types";
 
 /** Panel with the shared box-drawing corner ticks. */
@@ -74,7 +75,8 @@ export function Toggle({
 }
 
 export function StatusChip({ status }: { status: JobStatus }) {
-  return <span className={`chip chip--${status}`}>{status}</span>;
+  const t = useT();
+  return <span className={`chip chip--${status}`}>{t(`status.${status}`)}</span>;
 }
 
 /**

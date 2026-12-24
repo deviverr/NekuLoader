@@ -3,31 +3,31 @@ import { useEffect, useState } from "react";
 import { Notice, Panel, SectionHeading } from "../../../components";
 import * as api from "../../../lib/api";
 import { errorMessage } from "../../../lib/formats";
-import type { AppSettings, ToolInfo } from "../../../types";
-
-type Phase = "idle" | "installing" | "success" | "error";
+import { InstallProgress } from "../InstallProgress";
+import type { InstallState, ToolInfo } from "../../../types";
 
 export function ComponentsTab({
   tools,
+  install,
+  onInstall,
   onTools,
   activeDownloads,
   toast,
 }: {
-  draft: AppSettings;
-  onEdit: (patch: Partial<AppSettings>) => void;
   tools: ToolInfo[];
+  install: InstallState;
+  onInstall: () => void;
   onTools: (value: ToolInfo[]) => void;
   activeDownloads: number;
   toast: (message: string, tone?: "success" | "error" | "info") => void;
 }) {
   const t = useT();
   const [checking, setChecking] = useState(false);
-  const [phase, setPhase] = useState<Phase>("idle");
-  const [message, setMessage] = useState("");
 
   // Startup only checks which tools exist; run the real health checks
   // (versions included) once this tab is opened.
   useEffect(() => {
+    if (installing) return;
     let cancelled = false;
     void api
       .refreshTools()
@@ -42,7 +42,7 @@ export function ComponentsTab({
   }, []);
 
   const missing = tools.filter((tool) => tool.required && !tool.installed);
-  const installing = phase === "installing";
+  const installing = install.phase === "installing";
 
   async function refresh() {
     setChecking(true);
@@ -53,22 +53,6 @@ export function ComponentsTab({
       toast(errorMessage(error), "error");
     } finally {
       setChecking(false);
-    }
-  }
-
-  async function install() {
-    setPhase("installing");
-    setMessage(t("ui.43"));
-    try {
-      onTools(await api.installComponents());
-      setPhase("success");
-      setMessage(t("ui.44"));
-      toast(t("ui.45"), "success");
-    } catch (error) {
-      const text = errorMessage(error);
-      setPhase("error");
-      setMessage(text);
-      toast(text, "error");
     }
   }
 
@@ -100,8 +84,8 @@ export function ComponentsTab({
                 {tool.installed ? "✓" : "✕"}
               </span>
               <div>
-                <strong>{tool.name}</strong>
-                <small>{tool.version || tool.status}</small>
+                <strong>{t(tool.name)}</strong>
+                <small>{tool.version || t(tool.status)}</small>
                 <small className="tool__path">
                   {tool.path || (tool.required ? t("Required") : t("Optional"))}
                 </small>
@@ -132,7 +116,7 @@ export function ComponentsTab({
                   ? t("ui.53")
                   : undefined
             }
-            onClick={() => void install()}
+            onClick={onInstall}
           >
             {installing ? t("ui.54") : missing.length ? t("ui.55") : t("ui.56")}
           </button>
@@ -144,18 +128,9 @@ export function ComponentsTab({
           </Notice>
         )}
 
-        {phase !== "idle" && (
-          <Notice
-            tone={
-              phase === "error"
-                ? "error"
-                : phase === "success"
-                  ? "success"
-                  : "info"
-            }
-          >
-            {message}
-          </Notice>
+        {installing && <InstallProgress install={install} />}
+        {(install.phase === "error" || install.phase === "success") && (
+          <Notice tone={install.phase}>{t(install.message)}</Notice>
         )}
       </Panel>
     </div>
