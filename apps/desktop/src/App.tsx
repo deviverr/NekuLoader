@@ -19,7 +19,7 @@ import * as api from "./lib/api";
 import { errorMessage } from "./lib/formats";
 import { playSound } from "./lib/sound";
 import { ThemeProvider } from "./theme/ThemeProvider";
-import { LanguageProvider, systemLanguage, translate } from "./lib/i18n";
+import { LanguageProvider, languageCode, systemLanguage, translate } from "./lib/i18n";
 import { findUpdate, type AppUpdate } from "./lib/update";
 import type {
   AppSettings,
@@ -108,6 +108,9 @@ export default function App() {
         if (result.legacyImported) {
           toast("Settings and history imported from NekuLoader 3.1.", "success");
         }
+        if (result.jobs.some((job) => job.status === "paused" || job.status === "interrupted")) {
+          toast("Some downloads are paused. Open Downloads to continue them.");
+        }
         if (api.isTauri() && result.tools.some((tool) => tool.required && !tool.installed)) {
           setOverlay("settings");
           toast("Downloader components are missing.", "info");
@@ -147,7 +150,7 @@ export default function App() {
           playSound("complete", settings.soundEnabled, settings.soundVolume);
           const message = job.unavailableTracks
             ? `${job.title}: ${translate(settings.language, job.stage)}`
-            : `${job.title} ${translate(settings.language, "toast.ready")}`;
+            : translate(settings.language, "Ready: {0}", job.title);
           toast(message, job.unavailableTracks ? "info" : "success");
           if (settings.trayNotifications) void api.notifyDownload(message).catch(() => undefined);
           setLibraryRevision((revision) => revision + 1);
@@ -158,7 +161,9 @@ export default function App() {
         }
         if (job.status === "failed") {
           playSound("failed", settings.soundEnabled, settings.soundVolume);
-          const message = translate(settings.language, job.error || `${job.title} failed.`);
+          const message = job.error
+            ? translate(settings.language, job.error)
+            : translate(settings.language, "{0} failed.", job.title);
           toast(message, "error");
           if (settings.trayNotifications) void api.notifyDownload(message).catch(() => undefined);
         }
@@ -170,7 +175,9 @@ export default function App() {
     return () => { disposed = true; unsubscribe?.(); };
   }, [toast]);
 
+  const installingHere = useRef(false);
   const installComponents = useCallback(async () => {
+    installingHere.current = true;
     setInstall({ phase: "installing", message: "" });
     try {
       setTools(await api.installComponents());
@@ -179,8 +186,35 @@ export default function App() {
     } catch (error) {
       setInstall({ phase: "error", message: errorMessage(error) });
       toast(errorMessage(error), "error");
+    } finally {
+      installingHere.current = false;
     }
   }, [toast]);
+
+  const closeQuestion = useRef<string>(undefined);
+  closeQuestion.current =
+    install.phase === "installing" && settings
+      ? translate(
+          settings.language,
+          "Components are still being installed. Close anyway and start again later?",
+        )
+      : undefined;
+  useEffect(() => {
+    let unsubscribe: (() => void) | undefined;
+    let disposed = false;
+    void api
+      .confirmClose(() => closeQuestion.current)
+      .then((stop) => {
+        if (disposed) stop();
+        else unsubscribe = stop;
+      })
+      .catch(() => undefined);
+    return () => { disposed = true; unsubscribe?.(); };
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = languageCode(settings?.language ?? systemLanguage());
+  }, [settings?.language]);
 
   useEffect(() => {
     const stops: Array<() => void> = [];
@@ -198,6 +232,8 @@ export default function App() {
     // Settles an installation that was started before the window was reloaded.
     void api
       .onToolsFinished((error) => {
+        // The window that started it gets the result, with more detail, itself.
+        if (installingHere.current) return;
         setInstall((current) =>
           current.phase !== "installing"
             ? current
@@ -249,7 +285,8 @@ export default function App() {
   useEffect(() => {
     if (settings) void scan();
   }, [scan, libraryRevision, settings?.outputDir, settings?.scanSystemMusic, settings?.scanEverything,
-    settings?.musicFolders]);
+    // By content: every save returns a new array.
+    settings?.musicFolders.join("\n")]);
 
   const activeCount = useMemo(
     () => jobs.filter((job) => ACTIVE_STATUSES.includes(job.status)).length,
@@ -283,6 +320,7 @@ export default function App() {
   }
 
   const tr = (key: string) => translate(settings.language, key);
+  const unfinished = jobs.filter((job) => !["completed", "cancelled"].includes(job.status)).length;
   const menus: Menu[] = [
     {
       label: tr("menu.file"),
@@ -319,7 +357,7 @@ export default function App() {
   async function openOutputFolder() {
     if (!settings) return;
     try {
-      await api.reveal(settings.outputDir);
+      await api.openOutputFolder();
     } catch (error) {
       toast(errorMessage(error), "error");
     }
@@ -341,7 +379,8 @@ export default function App() {
             setJobs((current) => [job, ...current]);
             previousStatuses.current.set(job.id, job.status);
             playSound("queued", settings.soundEnabled, settings.soundVolume);
-            toast(start ? tr("toast.started") : tr("toast.queued"), "success");
+            const busy = install.phase === "installing" || activeCount >= settings.concurrentDownloads;
+            toast(start && !busy ? "toast.started" : "toast.queued", "success");
             setOverlay("queue");
             if (start) {
               void api.startJob(job.id).catch((error) => toast(errorMessage(error), "error"));
@@ -381,6 +420,9 @@ export default function App() {
           settings={settings}
           version={boot.version}
           downloading={activeCount > 0}
+          onQueue={() => setOverlay("queue")}
+          queueLabel={tr("queue.title")}
+          unfinished={unfinished}
           backgroundUrl={api.backgroundUrl(settings.backgroundImagePath)}
           player={<MiniPlayerBar onExpand={() => setSlide(1)} />}
           overlay={

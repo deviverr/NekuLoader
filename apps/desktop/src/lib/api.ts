@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { open } from "@tauri-apps/plugin-dialog";
+import { ask, open } from "@tauri-apps/plugin-dialog";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AndroidDevice,
   AppSettings,
@@ -216,14 +217,28 @@ export async function openLink(url: string): Promise<void> {
   else window.open(url, "_blank", "noreferrer");
 }
 
-export async function chooseFolder(): Promise<string | null> {
+/** File dialogs belong to the system, so their titles come ready translated. */
+export async function chooseFolder(title = "Choose download folder"): Promise<string | null> {
   if (!isTauri()) return null;
-  const result = await open({ directory: true, multiple: false, title: "Choose download folder" });
+  const result = await open({ directory: true, multiple: false, title });
   return typeof result === "string" ? result : null;
 }
 
 export async function reveal(path: string): Promise<void> {
   if (isTauri()) await revealItemInDir(path);
+}
+
+export async function openOutputFolder(): Promise<void> {
+  if (isTauri()) await invoke("open_output_folder");
+}
+
+/** Asks before the window closes while `question` is set. */
+export async function confirmClose(question: () => string | undefined): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return getCurrentWindow().onCloseRequested(async (event) => {
+    const text = question();
+    if (text && !(await ask(text, { title: "NekuLoader", kind: "warning" }))) event.preventDefault();
+  });
 }
 
 export async function onJobUpdate(callback: (job: DownloadJob) => void): Promise<UnlistenFn> {
@@ -357,22 +372,22 @@ export async function readClipboard(): Promise<string> {
 }
 
 /** Picks an exported cookies.txt for the downloader. */
-export async function chooseCookieFile(): Promise<string | null> {
+export async function chooseCookieFile(title = "Choose cookies.txt"): Promise<string | null> {
   if (!isTauri()) return null;
   const result = await open({
     multiple: false,
-    title: "Choose cookies.txt",
+    title,
     filters: [{ name: "Cookies", extensions: ["txt"] }],
   });
   return typeof result === "string" ? result : null;
 }
 
 /** Picks a background image or GIF for the theme editor. */
-export async function chooseImage(): Promise<string | null> {
+export async function chooseImage(title = "Choose a background image"): Promise<string | null> {
   if (!isTauri()) return null;
   const result = await open({
     multiple: false,
-    title: "Choose a background image",
+    title,
     filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "gif", "webp"] }],
   });
   return typeof result === "string" ? result : null;

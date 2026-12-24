@@ -201,7 +201,7 @@ export function ThemeEditorTab({
             type="button"
             className="button"
             onClick={async () => {
-              const chosen = await api.chooseImage();
+              const chosen = await api.chooseImage(t("Choose a background image"));
               if (!chosen) return;
               // Keep a short most-recent list, exactly as legacy 3.1 did.
               const recent = [

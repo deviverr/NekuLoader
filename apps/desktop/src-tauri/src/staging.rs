@@ -2,9 +2,9 @@
 //!
 //! Unfinished files never appear in the music folder under their final name.
 //! Each job works in `<output>/.nekuloader/<job>`, on the same drive as the
-//! output so that a finished track arrives with one atomic rename. Cleaning up
-//! after a failed attempt only ever touches this folder, never the user's
-//! own files.
+//! output so that a finished track arrives with one atomic rename. Downloaders
+//! only ever see this folder: yt-dlp takes a file with a matching name for its
+//! own earlier download and would convert and delete a song of the user's.
 
 use std::{
     fs,
@@ -12,6 +12,7 @@ use std::{
 };
 
 const FOLDER: &str = ".nekuloader";
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 const AUDIO: &[&str] = &["mp3", "flac", "opus", "m4a", "wav", "ogg"];
 
 /// The working folder for a job. Short, because Windows tools stop at 260
@@ -29,8 +30,7 @@ pub fn folder(output_dir: &Path, job_id: &str) -> PathBuf {
 /// Partial downloads stay, because yt-dlp continues them. A converted file does
 /// not: a conversion that was cut short looks just like a finished one.
 pub fn prepare(folder: &Path) -> Result<(), String> {
-    fs::create_dir_all(folder)
-        .map_err(|error| format!("Cannot create a working folder in the output folder: {error}"))?;
+    create(folder)?;
     for file in files_below(folder) {
         if !is_resumable(&file) {
             let _ = fs::remove_file(file);
@@ -39,11 +39,17 @@ pub fn prepare(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn create(folder: &Path) -> Result<(), String> {
+    // Another job may be removing the shared parent at this very moment.
+    fs::create_dir_all(folder)
+        .or_else(|_| fs::create_dir_all(folder))
+        .map_err(|error| format!("Cannot create a working folder in the output folder: {error}"))
+}
+
 /// [`prepare`] for SpotDL, which writes its tags last: a tagged file is known
 /// to be complete and lets a resumed playlist skip that track.
 pub fn prepare_tagged(folder: &Path) -> Result<(), String> {
-    fs::create_dir_all(folder)
-        .map_err(|error| format!("Cannot create a working folder in the output folder: {error}"))?;
+    create(folder)?;
     for file in files_below(folder) {
         if !(is_audio(&file) && is_tagged(&file)) {
             let _ = fs::remove_file(file);
@@ -60,38 +66,104 @@ pub fn clear(folder: &Path) {
 
 /// Removes the job's folder, and the shared parent once no job uses it.
 pub fn discard(folder: &Path) {
-    let _ = fs::remove_dir_all(folder);
+    // A helper that was just stopped may hold a file for a moment longer.
+    for _ in 0..5 {
+        if fs::remove_dir_all(folder).is_ok() || !folder.exists() {
+            break;
+        }
+        std::thread::sleep(RETRY_DELAY);
+    }
     if let Some(parent) = folder.parent() {
         // Fails, as intended, while another job still has a folder in it.
         let _ = fs::remove_dir(parent);
     }
 }
 
-/// Moves finished audio into the music folder, keeping sub-folders. An existing
-/// file is never replaced. With `tagged_only`, untagged files are left behind
-/// because the run was cut short and they may be incomplete.
-pub fn promote(folder: &Path, output_dir: &Path, tagged_only: bool) -> Vec<PathBuf> {
+/// Moves what SpotDL finished into the music folder, keeping sub-folders. With
+/// `tagged_only`, untagged files are left behind because the run was cut short
+/// and they may be incomplete.
+pub fn promote(folder: &Path, output_dir: &Path, tagged_only: bool) -> Result<Vec<PathBuf>, String> {
     let mut moved = Vec::new();
     for file in files_below(folder) {
         let Ok(relative) = file.strip_prefix(folder) else {
             continue;
         };
-        if !is_audio(&file) || (tagged_only && !is_tagged(&file)) {
+        if !is_audio(&file) || is_intermediate(&file) || (tagged_only && !is_tagged(&file)) {
             continue;
         }
-        let target = output_dir.join(relative);
-        if target.exists() {
-            continue;
+        moved.push(place(&file, &output_dir.join(relative))?);
+    }
+    Ok(moved)
+}
+
+/// Moves one finished track to `target` and returns where it ended up. An
+/// existing file is never replaced: when it is the same recording it stays and
+/// the new copy is dropped, otherwise the new track gets a number.
+pub fn place(file: &Path, target: &Path) -> Result<PathBuf, String> {
+    let failed = |error: std::io::Error| format!("Could not save {}: {error}", target.display());
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(failed)?;
+    }
+    let mut free = target.to_path_buf();
+    let mut number = 2;
+    while free.exists() {
+        if same_recording(file, &free) {
+            let _ = fs::remove_file(file);
+            return Ok(free);
         }
-        if let Some(parent) = target.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        match fs::rename(&file, &target) {
-            Ok(()) => moved.push(target),
-            Err(error) => log::warn!("A finished track could not be moved into place: {error}"),
+        let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+        let extension = target.extension().unwrap_or_default().to_string_lossy();
+        free = target.with_file_name(format!("{stem} ({number}).{extension}"));
+        number += 1;
+    }
+    let mut attempt = 0;
+    loop {
+        match fs::rename(file, &free) {
+            Ok(()) => return Ok(free),
+            // Antivirus programs and indexers open new files for a moment.
+            Err(_) if attempt < 10 => {
+                attempt += 1;
+                std::thread::sleep(RETRY_DELAY);
+            }
+            Err(error) => return Err(failed(error)),
         }
     }
-    moved
+}
+
+/// Finishes the artwork of a track while it is still in the working folder and
+/// moves it into place. The kept thumbnail goes into WAV files, which yt-dlp
+/// cannot do, and becomes `cover.jpg` in an album folder that has none.
+pub fn deliver(file: &Path, target: &Path, album_folder: bool) -> Result<PathBuf, String> {
+    let image = file.with_extension("jpg");
+    if image.is_file()
+        && file.extension().is_some_and(|extension| extension == "wav")
+        && let Ok(bytes) = fs::read(&image)
+        && let Err(error) = crate::tagging::embed_cover(file, bytes)
+    {
+        log::warn!("Embedding artwork into a WAV file failed: {error}");
+    }
+    let placed = place(file, target)?;
+    if image.is_file() {
+        let cover = placed.with_file_name("cover.jpg");
+        if !album_folder || cover.exists() || fs::rename(&image, &cover).is_err() {
+            let _ = fs::remove_file(&image);
+        }
+    }
+    Ok(placed)
+}
+
+/// yt-dlp notes the source page in the tags. Files without it count as the same
+/// when they carry the same name (the caller checked that) and length.
+fn same_recording(new: &Path, existing: &Path) -> bool {
+    let (left, right) = (crate::artwork::source_url(new), crate::artwork::source_url(existing));
+    if let (Some(left), Some(right)) = (left, right) {
+        return left == right;
+    }
+    let length = |path| crate::tagging::read_tags(path).and_then(|tags| tags.duration_seconds);
+    match (length(new), length(existing)) {
+        (Some(new), Some(existing)) => new > 0 && new.abs_diff(existing) <= 1,
+        _ => false,
+    }
 }
 
 fn is_tagged(path: &Path) -> bool {
@@ -102,6 +174,15 @@ fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
         .is_some_and(|value| AUDIO.contains(&value.to_ascii_lowercase().as_str()))
+}
+
+/// `song.temp.mp3` and `song.orig.mp3`, which FFmpeg steps write in between.
+fn is_intermediate(path: &Path) -> bool {
+    path.file_stem()
+        .is_some_and(|stem| {
+            let stem = stem.to_string_lossy();
+            stem.ends_with(".temp") || stem.ends_with(".orig")
+        })
 }
 
 /// `song.webm.part`, `song.webm.ytdl` and `song.webm.part-Frag12`.
@@ -171,6 +252,39 @@ mod tests {
         fs::remove_dir_all(music).unwrap();
     }
 
+    /// A silent WAV of the given length, optionally with the page it came from.
+    fn wav(path: &Path, seconds: u32, source: Option<&str>) {
+        let size = seconds * 8000;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + size).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        for value in [1_u16, 1] {
+            bytes.extend(value.to_le_bytes());
+        }
+        for value in [8000_u32, 8000] {
+            bytes.extend(value.to_le_bytes());
+        }
+        for value in [1_u16, 8] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(b"data");
+        bytes.extend(size.to_le_bytes());
+        bytes.resize(bytes.len() + size as usize, 128);
+        fs::write(path, bytes).unwrap();
+        if let Some(source) = source {
+            let tags = crate::tagging::CatalogTags {
+                title: source.into(),
+                artist: "A".into(),
+                album: String::new(),
+                album_artist: String::new(),
+                track_number: None,
+            };
+            crate::tagging::write_catalog_tags(path, &tags).unwrap();
+        }
+    }
+
     #[test]
     fn promotion_keeps_folders_and_existing_files() {
         let music = music_folder();
@@ -178,17 +292,61 @@ mod tests {
         fs::write(music.join("Альбом").join("old.mp3"), b"mine").unwrap();
         let work = folder(&music, "job2");
         fs::create_dir_all(work.join("Альбом")).unwrap();
-        fs::write(work.join("Альбом").join("old.mp3"), b"new").unwrap();
-        fs::write(work.join("Альбом").join("Песня.mp3"), b"new").unwrap();
-        fs::write(work.join("Альбом").join("notes.txt"), b"x").unwrap();
+        for name in ["old.mp3", "Песня.mp3", "Песня.temp.mp3", "notes.txt"] {
+            fs::write(work.join("Альбом").join(name), b"new").unwrap();
+        }
 
         // Nothing here has tags, so an interrupted run moves nothing.
-        assert!(promote(&work, &music, true).is_empty());
-        let moved = promote(&work, &music, false);
-        assert_eq!(moved, [music.join("Альбом").join("Песня.mp3")]);
+        assert!(promote(&work, &music, true).unwrap().is_empty());
+        let mut moved = promote(&work, &music, false).unwrap();
+        moved.sort();
+        assert_eq!(moved, [music.join("Альбом").join("old (2).mp3"), music.join("Альбом").join("Песня.mp3")]);
         assert_eq!(fs::read(music.join("Альбом").join("old.mp3")).unwrap(), b"mine");
         discard(&work);
         assert!(!music.join(FOLDER).exists());
+        fs::remove_dir_all(music).unwrap();
+    }
+
+    #[test]
+    fn a_song_with_the_same_name_is_kept_and_a_repeat_is_not_doubled() {
+        let music = music_folder();
+        let work = folder(&music, "job3");
+        prepare(&work).unwrap();
+        let target = music.join("Intro.wav");
+        wav(&target, 3, Some("https://youtu.be/mine"));
+        let original = fs::read(&target).unwrap();
+        let new = work.join("Intro.wav");
+
+        wav(&new, 3, Some("https://youtu.be/other"));
+        assert_eq!(place(&new, &target).unwrap(), music.join("Intro (2).wav"));
+        wav(&new, 3, Some("https://youtu.be/other"));
+        assert_eq!(place(&new, &target).unwrap(), music.join("Intro (2).wav"));
+        assert!(!new.exists());
+        // Without a source page the length decides.
+        wav(&new, 60, None);
+        assert_eq!(place(&new, &target).unwrap(), music.join("Intro (3).wav"));
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert_eq!(fs::read_dir(&music).unwrap().count(), 4);
+        fs::remove_dir_all(music).unwrap();
+    }
+
+    #[test]
+    fn artwork_never_replaces_the_users_images() {
+        let music = music_folder();
+        let work = folder(&music, "job4");
+        prepare(&work).unwrap();
+        fs::write(music.join("Song.jpg"), b"mine").unwrap();
+        for name in ["Song.mp3", "Song.jpg"] {
+            fs::write(work.join(name), b"new").unwrap();
+        }
+        deliver(&work.join("Song.mp3"), &music.join("Song.mp3"), false).unwrap();
+        assert_eq!(fs::read(music.join("Song.jpg")).unwrap(), b"mine");
+        assert!(!music.join("cover.jpg").exists());
+        for name in ["Next.mp3", "Next.jpg"] {
+            fs::write(work.join(name), b"new").unwrap();
+        }
+        deliver(&work.join("Next.mp3"), &music.join("Album").join("Next.mp3"), true).unwrap();
+        assert!(music.join("Album").join("cover.jpg").is_file());
         fs::remove_dir_all(music).unwrap();
     }
 

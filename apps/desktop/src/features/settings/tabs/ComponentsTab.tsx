@@ -85,7 +85,7 @@ export function ComponentsTab({
               </span>
               <div>
                 <strong>{t(tool.name)}</strong>
-                <small>{tool.version || t(tool.status)}</small>
+                <small title={tool.version || t(tool.status)}>{tool.version || t(tool.status)}</small>
                 <small className="tool__path">
                   {tool.path || (tool.required ? t("Required") : t("Optional"))}
                 </small>
@@ -124,7 +124,7 @@ export function ComponentsTab({
 
         {activeDownloads > 0 && (
           <Notice tone="warning">
-            {t("ui.57")} {activeDownloads} {t("ui.58")} {t("ui.59")}{" "}
+            {t("Pause the active downloads first ({0}).", activeDownloads)}
           </Notice>
         )}
 

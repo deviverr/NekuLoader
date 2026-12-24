@@ -266,6 +266,10 @@ describe("reported texts", () => {
     expect(translate("Русский", "Complete · 2 unavailable")).toBe("Готово · недоступно: 2");
     expect(translate("English", "Track 3 of 12")).toBe("Track 3 of 12");
     expect(translate("Русский", "something new")).toBe("something new");
+    // Names are not texts of ours, even when they look like a button label.
+    expect(translate("Русский", "Play Hard")).toBe("Play Hard");
+    expect(translate("Русский", "Remove Me")).toBe("Remove Me");
+    expect(translate("Русский", "Play {0}", "Hard")).toBe("Слушать Hard");
   });
 });
 
@@ -374,6 +378,27 @@ describe("queue controls", () => {
     await user.click(screen.getByRole("button", { name: "Clear finished" }));
     expect(remove).toHaveBeenCalledExactlyOnceWith("done");
     expect(onRemoved).toHaveBeenCalledWith("done");
+  });
+
+  it("offers a pause, not another start, for a job that waits for its turn", async () => {
+    const pause = vi.spyOn(api, "pauseJob").mockResolvedValue(undefined);
+    const waiting = { ...job("next", "queued"), stage: "Waiting for a free slot" };
+    const user = userEvent.setup();
+    render(<QueueView jobs={[waiting]} logs={{}} onRemoved={vi.fn()} toast={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Start all" })).not.toBeInTheDocument();
+    const names = screen.getAllByRole("button").map((button) => button.textContent);
+    expect(names).not.toContain("▶");
+    await user.click(screen.getByText("❚❚"));
+    expect(pause).toHaveBeenCalledWith("next");
+  });
+
+  it("shows the finished track itself in its folder", async () => {
+    const reveal = vi.spyOn(api, "reveal").mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    const done = { ...job("done", "completed"), outputPath: "D:\\Music\\Song.mp3" };
+    render(<QueueView jobs={[done]} logs={{}} onRemoved={vi.fn()} toast={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Show in folder" }));
+    expect(reveal).toHaveBeenCalledWith("D:\\Music\\Song.mp3");
   });
 });
 

@@ -14,6 +14,10 @@ interface ShellProps {
   version: string;
   /** Drives the cat: running while anything is downloading, asleep otherwise. */
   downloading: boolean;
+  /** Opens the queue; `unfinished` is shown next to it. */
+  onQueue: () => void;
+  queueLabel: string;
+  unfinished: number;
   backgroundUrl?: string;
   /** The persistent player strip, mounted regardless of the active slide. */
   player?: ReactNode;
@@ -30,6 +34,9 @@ export function Shell({
   settings,
   version,
   downloading,
+  onQueue,
+  queueLabel,
+  unfinished,
   backgroundUrl,
   player,
   overlay,
@@ -48,6 +55,9 @@ export function Shell({
 
       <header className="topbar">
         <MenuBar menus={menus} />
+        <button type="button" className="topbar__queue" onClick={onQueue}>
+          {unfinished ? `${queueLabel} · ${unfinished}` : queueLabel}
+        </button>
         <span className="topbar__mark">NEKULOADER</span>
         <span className="topbar__version">v{version}</span>
       </header>

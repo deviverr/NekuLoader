@@ -11,6 +11,25 @@ import type { Language } from "./i18n";
 type Row = readonly [en: string, ru: string, uk: string, es: string, fr: string, de: string];
 
 const rows: Row[] = [
+  // --- interface ------------------------------------------------------------
+  ["Downloads", "Загрузки", "Завантаження", "Descargas", "Téléchargements", "Downloads"],
+  ["Some downloads are paused. Open Downloads to continue them.", "Есть приостановленные загрузки. Продолжить их можно в окне «Загрузки».", "Є призупинені завантаження. Продовжити їх можна у вікні «Завантаження».", "Hay descargas en pausa. Continúalas en Descargas.", "Des téléchargements sont en pause. Reprenez-les dans Téléchargements.", "Einige Downloads sind pausiert. Unter „Downloads“ geht es weiter."],
+  ["Components are still being installed. Close anyway and start again later?", "Компоненты ещё устанавливаются. Закрыть и начать заново позже?", "Компоненти ще встановлюються. Закрити й почати заново пізніше?", "Los componentes aún se están instalando. ¿Cerrar y empezar de nuevo más tarde?", "Les composants sont encore en cours d’installation. Fermer et recommencer plus tard ?", "Komponenten werden noch installiert. Trotzdem schließen und später neu beginnen?"],
+  ["Keep NekuLoader open until this ends.", "Не закрывайте NekuLoader, пока идёт установка.", "Не закривайте NekuLoader, доки триває встановлення.", "No cierres NekuLoader hasta que termine.", "Gardez NekuLoader ouvert jusqu’à la fin.", "Lass NekuLoader geöffnet, bis das fertig ist."],
+  ["Tracks: {0}", "Треков: {0}", "Треків: {0}", "Pistas: {0}", "Pistes : {0}", "Titel: {0}"],
+  ["Log (lines: {0})", "Журнал (строк: {0})", "Журнал (рядків: {0})", "Registro (líneas: {0})", "Journal (lignes : {0})", "Protokoll (Zeilen: {0})"],
+  ["Ready: {0}", "Готово: {0}", "Готово: {0}", "Listo: {0}", "Terminé : {0}", "Fertig: {0}"],
+  ["Pause the active downloads first ({0}).", "Сначала приостановите загрузки (активных: {0}).", "Спочатку призупиніть завантаження (активних: {0}).", "Primero pausa las descargas activas ({0}).", "Mettez d’abord en pause les téléchargements actifs ({0}).", "Pausiere zuerst die aktiven Downloads ({0})."],
+  ["Progress", "Ход выполнения", "Перебіг виконання", "Progreso", "Progression", "Fortschritt"],
+  ["{0} degrees", "Градусов: {0}", "Градусів: {0}", "{0} grados", "{0} degrés", "{0} Grad"],
+  ["Choose download folder", "Выберите папку", "Виберіть теку", "Elige una carpeta", "Choisissez un dossier", "Ordner wählen"],
+  ["Choose cookies.txt", "Выберите cookies.txt", "Виберіть cookies.txt", "Elige cookies.txt", "Choisissez cookies.txt", "cookies.txt wählen"],
+  ["Choose a background image", "Выберите фоновое изображение", "Виберіть фонове зображення", "Elige una imagen de fondo", "Choisissez une image de fond", "Hintergrundbild wählen"],
+  ["unauthorized", "разрешите отладку на экране телефона", "дозвольте налагодження на екрані телефона", "permite la depuración en el teléfono", "autorisez le débogage sur le téléphone", "Debugging am Handy erlauben"],
+  ["offline", "не отвечает", "не відповідає", "no responde", "ne répond pas", "antwortet nicht"],
+  ["device", "подключён", "підключено", "conectado", "connecté", "verbunden"],
+  ["Click or press Enter to pet. Drag, or use left and right arrow keys, to move along the player.", "Нажмите мышью или Enter, чтобы погладить. Перетащите или нажимайте стрелки влево и вправо, чтобы передвинуть.", "Натисніть мишею або Enter, щоб погладити. Перетягніть або натискайте стрілки вліво та вправо, щоб пересунути.", "Haz clic o pulsa Intro para acariciar. Arrastra o usa las flechas izquierda y derecha para mover.", "Cliquez ou appuyez sur Entrée pour caresser. Faites glisser ou utilisez les flèches gauche et droite pour déplacer.", "Klicken oder Enter drücken zum Streicheln. Ziehen oder Pfeiltasten links und rechts zum Bewegen."],
+
   // --- labels ---------------------------------------------------------------
   ["Music link", "Ссылка на музыку", "Посилання на музику", "Enlace de música", "Lien musical", "Musiklink"],
   ["Clear link", "Очистить ссылку", "Очистити посилання", "Borrar enlace", "Effacer le lien", "Link löschen"],
@@ -140,7 +159,7 @@ const rows: Row[] = [
   ["Spotify playlist fallback cannot verify the complete track list. Use SpotDL or a direct-source playlist link.", "Для плейлистов Spotify нужен SpotDL: Настройки → Компоненты.", "Для плейлистів Spotify потрібен SpotDL: Налаштування → Компоненти.", "Las listas de Spotify necesitan SpotDL: Ajustes → Componentes.", "Les playlists Spotify nécessitent SpotDL : Réglages → Composants.", "Spotify-Playlists benötigen SpotDL: Einstellungen → Komponenten."],
 
   // --- download errors ------------------------------------------------------
-  ["YouTube asked for a sign-in check. In Settings → General, choose a browser to read cookies from (Firefox is the most reliable) or a cookies.txt file, then retry.", "YouTube просит подтвердить вход. В разделе Настройки → Общие выберите браузер для cookies (надёжнее всего Firefox) или файл cookies.txt и повторите.", "YouTube просить підтвердити вхід. У розділі Налаштування → Загальні виберіть браузер для cookies (найнадійніше Firefox) або файл cookies.txt і повторіть.", "YouTube pidió iniciar sesión. En Ajustes → General elige un navegador para las cookies (Firefox es el más fiable) o un archivo cookies.txt y reintenta.", "YouTube demande une connexion. Dans Réglages → Général, choisissez un navigateur pour les cookies (Firefox est le plus fiable) ou un fichier cookies.txt, puis réessayez.", "YouTube verlangt eine Anmeldung. Wähle unter Einstellungen → Allgemein einen Browser für Cookies (am zuverlässigsten Firefox) oder eine cookies.txt und versuche es erneut."],
+  ["YouTube asked for a sign-in check. In Settings → General, choose a browser to read cookies from (Firefox is the most reliable) or a cookies.txt file, then retry.", "YouTube просит подтвердить вход. В разделе Настройки → Основные выберите браузер для cookies (надёжнее всего Firefox) или файл cookies.txt и повторите.", "YouTube просить підтвердити вхід. У розділі Налаштування → Основні виберіть браузер для cookies (найнадійніше Firefox) або файл cookies.txt і повторіть.", "YouTube pidió iniciar sesión. En Ajustes → General elige un navegador para las cookies (Firefox es el más fiable) o un archivo cookies.txt y reintenta.", "YouTube demande une connexion. Dans Réglages → Général, choisissez un navigateur pour les cookies (Firefox est le plus fiable) ou un fichier cookies.txt, puis réessayez.", "YouTube verlangt eine Anmeldung. Wähle unter Einstellungen → Allgemein einen Browser für Cookies (am zuverlässigsten Firefox) oder eine cookies.txt und versuche es erneut."],
   ["The source is rate-limiting this connection (HTTP 429). Wait a few minutes or lower parallel downloads, then retry.", "Источник ограничил частоту запросов (HTTP 429). Подождите несколько минут или уменьшите число одновременных загрузок.", "Джерело обмежило частоту запитів (HTTP 429). Зачекайте кілька хвилин або зменште кількість одночасних завантажень.", "La fuente limita la conexión (HTTP 429). Espera unos minutos o reduce las descargas simultáneas.", "La source limite les requêtes (HTTP 429). Patientez quelques minutes ou réduisez les téléchargements simultanés.", "Die Quelle begrenzt die Anfragen (HTTP 429). Warte einige Minuten oder verringere parallele Downloads."],
   ["The source refused the download (HTTP 403). Update components in Settings → Components, then retry.", "Источник отказал в загрузке (HTTP 403). Обновите компоненты (Настройки → Компоненты) и повторите.", "Джерело відмовило в завантаженні (HTTP 403). Оновіть компоненти (Налаштування → Компоненти) і повторіть.", "La fuente rechazó la descarga (HTTP 403). Actualiza los componentes en Ajustes → Componentes y reintenta.", "La source a refusé le téléchargement (HTTP 403). Mettez à jour les composants dans Réglages → Composants, puis réessayez.", "Die Quelle hat den Download verweigert (HTTP 403). Aktualisiere die Komponenten unter Einstellungen → Komponenten."],
   ["This item is private.", "Это закрытая запись.", "Це закритий запис.", "Este contenido es privado.", "Cet élément est privé.", "Dieser Inhalt ist privat."],
@@ -152,6 +171,20 @@ const rows: Row[] = [
   ["Cannot create output folder: {0}", "Не удалось создать папку для музыки: {0}", "Не вдалося створити теку для музики: {0}", "No se pudo crear la carpeta de destino: {0}", "Impossible de créer le dossier de sortie : {0}", "Zielordner konnte nicht erstellt werden: {0}"],
   ["Cannot create a working folder in the output folder: {0}", "Нет доступа к папке для музыки: {0}", "Немає доступу до теки для музики: {0}", "No se puede escribir en la carpeta de destino: {0}", "Impossible d’écrire dans le dossier de sortie : {0}", "Kein Schreibzugriff auf den Zielordner: {0}"],
   ["Could not start {0}: {1}", "Не удалось запустить {0}: {1}", "Не вдалося запустити {0}: {1}", "No se pudo iniciar {0}: {1}", "Impossible de démarrer {0} : {1}", "{0} konnte nicht gestartet werden: {1}"],
+
+  ["Found", "Найдено", "Знайдено", "Encontrado", "Trouvé", "Gefunden"],
+  ["Retrying", "Повторяю попытку", "Повторюю спробу", "Reintentando", "Nouvelle tentative", "Neuer Versuch"],
+  ["Unknown artist", "Неизвестный исполнитель", "Невідомий виконавець", "Artista desconocido", "Artiste inconnu", "Unbekannter Künstler"],
+  ["Untitled media", "Без названия", "Без назви", "Sin título", "Sans titre", "Ohne Titel"],
+  ["SHA-256 verification failed for {0}", "Файл {0} повреждён при скачивании. Попробуйте снова.", "Файл {0} пошкоджено під час завантаження. Спробуйте ще раз.", "El archivo {0} se dañó al descargarse. Inténtalo de nuevo.", "Le fichier {0} a été endommagé pendant le téléchargement. Réessayez.", "Die Datei {0} wurde beim Herunterladen beschädigt. Versuche es erneut."],
+  ["{0} timed out during its health check", "{0} не запустился вовремя. Возможно, мешает антивирус.", "{0} не запустився вчасно. Можливо, заважає антивірус.", "{0} no arrancó a tiempo. Quizá lo bloquea el antivirus.", "{0} n’a pas démarré à temps. L’antivirus le bloque peut-être.", "{0} ist nicht rechtzeitig gestartet. Vielleicht blockiert es der Virenschutz."],
+  ["{0} failed its health check with status {1}", "{0} не запускается ({1})", "{0} не запускається ({1})", "{0} no arranca ({1})", "{0} ne démarre pas ({1})", "{0} startet nicht ({1})"],
+  ["Upstream returned HTTP {0} while downloading {1}", "Сервер ответил HTTP {0} при скачивании {1}", "Сервер відповів HTTP {0} під час завантаження {1}", "El servidor respondió HTTP {0} al descargar {1}", "Le serveur a répondu HTTP {0} en téléchargeant {1}", "Der Server antwortete mit HTTP {0} beim Herunterladen von {1}"],
+  ["Could not stage {0}: {1}", "Не удалось сохранить {0}: {1}", "Не вдалося зберегти {0}: {1}", "No se pudo guardar {0}: {1}", "Impossible d’enregistrer {0} : {1}", "{0} konnte nicht gespeichert werden: {1}"],
+  ["Could not save {0}: {1}", "Не удалось сохранить {0}: {1}", "Не вдалося зберегти {0}: {1}", "No se pudo guardar {0}: {1}", "Impossible d’enregistrer {0} : {1}", "{0} konnte nicht gespeichert werden: {1}"],
+  ["{0} of {1} files could not be copied", "Не скопировано файлов: {0} из {1}", "Не скопійовано файлів: {0} з {1}", "Archivos sin copiar: {0} de {1}", "Fichiers non copiés : {0} sur {1}", "Nicht kopierte Dateien: {0} von {1}"],
+  ["No internet connection, or the site is not responding.", "Нет интернета или сайт не отвечает.", "Немає інтернету або сайт не відповідає.", "No hay conexión a internet o el sitio no responde.", "Pas de connexion internet, ou le site ne répond pas.", "Keine Internetverbindung, oder die Seite antwortet nicht."],
+  ["The cookies.txt file chosen in Settings could not be read: {0}", "Не удалось прочитать файл cookies.txt из настроек: {0}", "Не вдалося прочитати файл cookies.txt з налаштувань: {0}", "No se pudo leer el archivo cookies.txt de los ajustes: {0}", "Impossible de lire le fichier cookies.txt des réglages : {0}", "Die in den Einstellungen gewählte cookies.txt konnte nicht gelesen werden: {0}"],
 
   // --- player, library and devices --------------------------------------------
   ["That track could not be played.", "Не удалось воспроизвести этот трек.", "Не вдалося відтворити цей трек.", "No se pudo reproducir esta pista.", "Ce titre n’a pas pu être lu.", "Dieser Titel konnte nicht abgespielt werden."],
@@ -196,9 +229,34 @@ export const messages = Object.fromEntries(
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/**
+ * Patterns the interface fills in itself. It always has the values at hand, so
+ * recognising them in finished text would only catch names such as "Play Hard".
+ */
+const INTERFACE_ONLY = new Set<string>(
+  [
+    "Tracks: {0}",
+    "Log (lines: {0})",
+    "Ready: {0}",
+    "Pause the active downloads first ({0}).",
+    "{0} degrees",
+    "{0} of {1}",
+    "Show {0} in folder",
+    "Remove {0}",
+    "Play {0}",
+    "Pause {0}",
+    "{0} left",
+    "{0} failed.",
+    "Installing components: {0}",
+    "{0} · {1} of {2}",
+    "Download NekuLoader {0}"
+  ],
+);
+
 /** Longer patterns first, so "Track {0} of {1}: {2}" wins over its prefix. */
 const templates = rows
   .map(([en]) => en)
+  .filter((en) => !INTERFACE_ONLY.has(en))
   // A text that is only placeholders would match almost anything.
   .filter((en) => /\{\d\}/.test(en) && /[A-Za-z]{4}/.test(en.replace(/\{\d\}/g, "")))
   .sort((left, right) => right.length - left.length)

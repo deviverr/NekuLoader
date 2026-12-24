@@ -491,16 +491,22 @@ export function translate(language: string, key: string, ...values: Array<string
   return made ? fill(dictionary[made.key], made.values) : key;
 }
 
+const CODES: Record<string, Language> = {
+  ru: "Русский",
+  uk: "Українська",
+  es: "Español",
+  fr: "Français",
+  de: "Deutsch",
+};
+
 /** The interface language that suits this computer, for the first launch. */
 export function systemLanguage(): Language {
-  const codes: Record<string, Language> = {
-    ru: "Русский",
-    uk: "Українська",
-    es: "Español",
-    fr: "Français",
-    de: "Deutsch",
-  };
-  return codes[navigator.language.slice(0, 2).toLowerCase()] ?? "English";
+  return CODES[navigator.language.slice(0, 2).toLowerCase()] ?? "English";
+}
+
+/** For the `lang` attribute, which screen readers choose their voice by. */
+export function languageCode(language: string): string {
+  return Object.keys(CODES).find((code) => CODES[code] === language) ?? "en";
 }
 
 export function dictionaryKeys(language: Language): string[] {

@@ -126,6 +126,9 @@ pub struct DownloadJob {
     /// Missing entries in a partially completed collection; old jobs default to zero.
     #[serde(default)]
     pub unavailable_tracks: usize,
+    /// First finished track, for "Show in folder".
+    #[serde(default)]
+    pub output_path: Option<String>,
 }
 
 /// How Deezer and Apple Music links are re-searched against a downloadable

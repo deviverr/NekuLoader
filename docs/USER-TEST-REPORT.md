@@ -1,6 +1,6 @@
 # NekuLoader simulated user review — 2026-11-10
 
-Scope: the user-selected Mac checkout at `/Users/dev/Projects/NekuLoader/recovered-src`, `apps/desktop` version 3.2.0-alpha.2. Initial investigation and fixes also covered the older KINGSTON checkout; the user then selected the newer Mac copy as the project base. Player changes were ported selectively to preserve its existing improvements. Existing work in progress was preserved.
+Scope: the user-selected Mac checkout at `~/Projects/NekuLoader/recovered-src`, `apps/desktop` version 3.2.0-alpha.2. Initial investigation and fixes also covered the older KINGSTON checkout; the user then selected the newer Mac copy as the project base. Player changes were ported selectively to preserve its existing improvements. Existing work in progress was preserved.
 
 ## Method and evidence
 
@@ -40,7 +40,7 @@ Big Buck Bunny film (https://www.youtube.com/watch?v=aqz-KE-bpKQ), which is
 licensed CC BY 3.0 (https://peach.blender.org/about/). Attribution: (c) 2008
 Blender Foundation / www.bigbuckbunny.org. The test is a private extracted-audio
 copy, not a redistributed website asset. Output stays in
-`/Users/dev/Projects/NekuLoader/release-qa/media`.
+`~/Projects/NekuLoader/release-qa/media`.
 
 The download completed at 100%; FFprobe confirmed MP3 audio, embedded artwork,
 and 634.578146 seconds. Native Library found the file automatically. Play, seek,

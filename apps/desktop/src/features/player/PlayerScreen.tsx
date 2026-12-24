@@ -384,7 +384,7 @@ function AlbumRow({
         <button type="button" className="album__text" onClick={onToggle} aria-expanded={open}>
           <strong>{album.title}</strong>
           <small>
-            {album.artist || t("player.unknownArtist")} · {album.tracks.length} {t("player.tracksCount")}
+            {album.artist || t("player.unknownArtist")} · {t("Tracks: {0}", album.tracks.length)}
           </small>
         </button>
         <span className="album__chevron" aria-hidden="true">

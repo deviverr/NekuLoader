@@ -38,13 +38,13 @@ jobs:
       matrix:
         include:
           - os: macos-14
-            bundles: app,dmg
+            bundles: --bundles app,dmg
           - os: macos-15-intel
-            bundles: app,dmg
+            bundles: --bundles app,dmg
           - os: windows-2022
-            bundles: nsis
+            bundles: --no-bundle
           - os: ubuntu-22.04
-            bundles: deb,rpm
+            bundles: --bundles deb,rpm
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -76,7 +76,12 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_STRIP: none
           CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
-        run: npm run tauri build -- --bundles ${{ matrix.bundles }} -- --locked
+        run: npm run tauri build -- ${{ matrix.bundles }} -- --locked
+      - name: Build the Windows installer
+        if: runner.os == 'Windows' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/'))
+        env:
+          MAKENSIS: 'C:\Program Files (x86)\NSIS\makensis.exe'
+        run: npm run installer
       - name: Keep candidate installers
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

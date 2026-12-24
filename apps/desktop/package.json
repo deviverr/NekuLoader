@@ -11,7 +11,8 @@
     "check": "tsc --noEmit && vitest run",
     "test": "vitest",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "installer": "node installer/build.mjs"
   },
   "dependencies": {
     "@fontsource/pixelify-sans": "^5.3.0",

@@ -6,7 +6,7 @@
 //! The server stops on request or after [`SHARE_LIFETIME`].
 
 use std::{
-    io::Write,
+    io::{Read, Write},
     net::{IpAddr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     sync::Arc,
@@ -52,6 +52,9 @@ struct ShareContext {
     files: Vec<SharedFile>,
     zip_dir: PathBuf,
     zip: Mutex<Option<PathBuf>>,
+    language: String,
+    /// Set when the share ends, which also stops a ZIP being built.
+    stopped: CancellationToken,
 }
 
 #[derive(Default)]
@@ -81,6 +84,7 @@ impl ShareManager {
         self: &Arc<Self>,
         files: Vec<PathBuf>,
         cache_dir: PathBuf,
+        language: &str,
     ) -> Result<ShareInfo, String> {
         if files.is_empty() {
             return Err("Choose at least one track to share".into());
@@ -124,13 +128,15 @@ impl ShareManager {
             expires_at: Utc::now() + chrono::Duration::from_std(SHARE_LIFETIME).unwrap_or_default(),
         };
 
+        let cancel = CancellationToken::new();
         let context = Arc::new(ShareContext {
             token,
             files: shared,
             zip_dir: cache_dir,
             zip: Mutex::new(None),
+            language: language.into(),
+            stopped: cancel.child_token(),
         });
-        let cancel = CancellationToken::new();
         let share_id = context.token.clone();
         *self.active.lock().await = Some(ActiveShare {
             id: share_id.clone(),
@@ -144,7 +150,7 @@ impl ShareManager {
             tokio::pin!(deadline);
             let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
             // Stopping or expiring also ends the transfers already running.
-            let stopped = cancel.child_token();
+            let stopped = context.stopped.clone();
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -305,14 +311,26 @@ async fn ensure_zip(context: &ShareContext) -> Result<PathBuf, String> {
         .map(|file| (file.name.clone(), file.path.clone()))
         .collect();
     let output = target.clone();
-    tokio::task::spawn_blocking(move || build_zip(&output, &entries))
+    let stopped = context.stopped.clone();
+    // Runs on by itself when the request goes away, so it cleans up itself.
+    tokio::task::spawn_blocking(move || {
+        let result = build_zip(&output, &entries, &stopped);
+        if result.is_err() || stopped.is_cancelled() {
+            let _ = std::fs::remove_file(&output);
+        }
+        result
+    })
         .await
         .map_err(|error| error.to_string())??;
     *guard = Some(target.clone());
     Ok(target)
 }
 
-fn build_zip(target: &Path, entries: &[(String, PathBuf)]) -> Result<(), String> {
+fn build_zip(
+    target: &Path,
+    entries: &[(String, PathBuf)],
+    stopped: &CancellationToken,
+) -> Result<(), String> {
     let file = std::fs::File::create(target).map_err(|error| error.to_string())?;
     let mut writer = zip::ZipWriter::new(std::io::BufWriter::new(file));
     // Audio is already compressed; storing is fast and loses nothing.
@@ -331,7 +349,16 @@ fn build_zip(target: &Path, entries: &[(String, PathBuf)]) -> Result<(), String>
             .start_file(unique, options)
             .map_err(|error| error.to_string())?;
         let mut source = std::fs::File::open(path).map_err(|error| error.to_string())?;
-        std::io::copy(&mut source, &mut writer).map_err(|error| error.to_string())?;
+        let mut chunk = vec![0_u8; 256 * 1024];
+        loop {
+            if stopped.is_cancelled() {
+                return Err("Sharing was stopped".into());
+            }
+            match source.read(&mut chunk).map_err(|error| error.to_string())? {
+                0 => break,
+                count => writer.write_all(&chunk[..count]).map_err(|error| error.to_string())?,
+            }
+        }
     }
     writer
         .finish()
@@ -464,7 +491,20 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+/// Language code, track count, button and hint, in the app's language.
+fn page_texts(language: &str) -> [&'static str; 4] {
+    match language {
+        "Русский" => ["ru", "Треков:", "Скачать всё (ZIP)", "iPhone: файлы сохраняются в «Файлы» → «Загрузки». Android: в «Загрузки». Нажмите на трек, чтобы скачать его отдельно."],
+        "Українська" => ["uk", "Треків:", "Завантажити все (ZIP)", "iPhone: файли зберігаються у «Файли» → «Завантаження». Android: у «Завантаження». Натисніть на трек, щоб завантажити його окремо."],
+        "Español" => ["es", "Pistas:", "Descargar todo (ZIP)", "iPhone: los archivos se guardan en Archivos → Descargas. Android: en Descargas. Toca una pista para guardarla por separado."],
+        "Français" => ["fr", "Pistes :", "Tout télécharger (ZIP)", "iPhone : les fichiers sont enregistrés dans Fichiers → Téléchargements. Android : dans Téléchargements. Touchez une piste pour l’enregistrer séparément."],
+        "Deutsch" => ["de", "Titel:", "Alles herunterladen (ZIP)", "iPhone: Dateien landen in Dateien → Downloads. Android: in Downloads. Tippe auf einen Titel, um ihn einzeln zu speichern."],
+        _ => ["en", "Tracks:", "Download all (ZIP)", "iPhone: files are saved to the Files app → Downloads. Android: files are saved to Downloads. Tap a track to save it on its own."],
+    }
+}
+
 fn index_page(context: &ShareContext) -> String {
+    let [language, tracks, download, hint] = page_texts(&context.language);
     let total: u64 = context.files.iter().map(|file| file.size).sum();
     let rows: String = context
         .files
@@ -479,7 +519,7 @@ fn index_page(context: &ShareContext) -> String {
         })
         .collect();
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NekuLoader transfer</title>
+        r#"<!doctype html><html lang="{language}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NekuLoader</title>
 <style>
 :root{{color-scheme:light dark;--bg:#f4f4f4;--fg:#111;--muted:#666;--card:#fff;--line:#ddd;--accent:#111}}
 @media (prefers-color-scheme:dark){{:root{{--bg:#0d0d0d;--fg:#eee;--muted:#999;--card:#181818;--line:#2a2a2a;--accent:#eee}}}}
@@ -492,10 +532,10 @@ li{{display:flex;justify-content:space-between;gap:12px;padding:12px 14px;border
 li a{{color:var(--fg);text-decoration:none;word-break:break-word}}li span{{color:var(--muted);white-space:nowrap;font-size:14px}}
 small{{display:block;color:var(--muted);margin-top:16px}}
 </style></head><body><main>
-<h1>NekuLoader</h1><p>{count} tracks · {size}</p>
-<a class="all" href="all.zip" download>Download all (ZIP)</a>
+<h1>NekuLoader</h1><p>{tracks} {count} · {size}</p>
+<a class="all" href="all.zip" download>{download}</a>
 <ul>{rows}</ul>
-<small>iPhone: files are saved to the Files app → Downloads. Android: files are saved to Downloads. Tap a track to save it on its own.</small>
+<small>{hint}</small>
 </main></body></html>"#,
         count = context.files.len(),
         size = human_size(total),
@@ -537,6 +577,8 @@ mod tests {
             files: vec![SharedFile { name: "song.mp3".into(), path: track, size: 10 }],
             zip_dir: dir.clone(),
             zip: Mutex::new(None),
+            language: "Русский".into(),
+            stopped: CancellationToken::new(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -558,7 +600,7 @@ mod tests {
 
         assert!(get(address, "GET /wrong/ HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 404"));
         let page = get(address, "GET /tok/ HTTP/1.1\r\n\r\n").await;
-        assert!(page.contains("song.mp3"));
+        assert!(page.contains("song.mp3") && page.contains("Скачать всё (ZIP)"));
         let partial = get(address, "GET /tok/f/0 HTTP/1.1\r\nRange: bytes=2-4\r\n\r\n").await;
         assert!(partial.starts_with("HTTP/1.1 206"));
         assert!(partial.ends_with("234"));
@@ -579,7 +621,7 @@ mod tests {
         std::fs::write(&track, vec![7_u8; 300_000]).unwrap();
 
         let manager = Arc::new(ShareManager::default());
-        let info = manager.start(vec![track], dir.clone()).await.unwrap();
+        let info = manager.start(vec![track], dir.clone(), "English").await.unwrap();
         println!("share url: {}", info.url);
         assert!(!info.url.contains("127.0.0.1"));
 

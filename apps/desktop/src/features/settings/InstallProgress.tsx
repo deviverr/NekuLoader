@@ -9,7 +9,10 @@ export function InstallProgress({ install }: { install: InstallState }) {
   const { progress } = install;
   const loaded = progress && progress.downloaded >= progress.total;
   return (
-    <div className="setting-stack" role="status">
+    <div className="setting-stack">
+      <p className="muted" role="status">
+        {t("Keep NekuLoader open until this ends.")}
+      </p>
       <p className="muted">
         {!progress
           ? t("ui.43")
@@ -20,7 +23,7 @@ export function InstallProgress({ install }: { install: InstallState }) {
                 t("{0} · {1} of {2}", progress.file, formatBytes(progress.downloaded), formatBytes(progress.total)),
               )}
       </p>
-      <Progress value={progress?.total ? (progress.downloaded / progress.total) * 100 : 0} />
+      <Progress label={t("Progress")} value={progress?.total ? (progress.downloaded / progress.total) * 100 : 0} />
     </div>
   );
 }

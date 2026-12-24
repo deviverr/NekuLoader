@@ -285,7 +285,7 @@ function DirectionDial({
         aria-valuenow={Math.round(value)}
         aria-valuemin={0}
         aria-valuemax={359}
-        aria-valuetext={`${Math.round(value)} degrees`}
+        aria-valuetext={t("{0} degrees", Math.round(value))}
         onPointerDown={(event) => {
           event.currentTarget.setPointerCapture(event.pointerId);
           aim(event);

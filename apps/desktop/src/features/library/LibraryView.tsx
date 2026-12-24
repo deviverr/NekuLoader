@@ -116,8 +116,7 @@ export function LibraryView({
           title={t("library.title")}
           aside={
             <span className="muted">
-              {query ? t("{0} of {1}", visible.length, tracks.length) : tracks.length}{" "}
-              {tracks.length === 1 ? t("download.track") : t("download.tracks")}
+              {t("Tracks: {0}", query ? t("{0} of {1}", visible.length, tracks.length) : tracks.length)}
             </span>
           }
         />

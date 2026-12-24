@@ -92,7 +92,7 @@ export function CatBar({ running }: { running: boolean }) {
         <PixelCat pose={petted ? "pet" : running && !dragging ? "run" : "sleep"} playing={motionScale > 0} />
         {petted && <span key={petCount} className="catbar__heart" aria-hidden="true">♥</span>}
       </button>
-      <span id="cat-instructions" className="sr-only">Click or press Enter to pet. Drag, or use left and right arrow keys, to move along the player.</span>
+      <span id="cat-instructions" className="sr-only">{t("Click or press Enter to pet. Drag, or use left and right arrow keys, to move along the player.")}</span>
       <span className="sr-only" role="status">{petted ? t("Neku is purring.") : ""}</span>
     </div>
   );

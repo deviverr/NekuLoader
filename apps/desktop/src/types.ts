@@ -175,6 +175,8 @@ export interface DownloadJob {
   /** Tail of raw downloader output, for the queue terminal panel on cold load. */
   recentLog?: string[];
   unavailableTracks?: number;
+  /** First finished track of the job. */
+  outputPath?: string | null;
 }
 
 export interface ToolInfo {

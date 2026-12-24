@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /home/nekudev/nekuloader-release-20261110
-[ "$(id -u)" = 0 ] || { echo 'Run with sudo bash /home/nekudev/nekuloader-release-20261110/activate.sh'; exit 1; }
+cd "$(dirname "$0")"
+[ "$(id -u)" = 0 ] || { echo 'Run with sudo bash activate.sh'; exit 1; }
 # Fail safely rather than overwrite a site configured after preparation.
 [ ! -e /etc/nginx/sites-available/nekudev.com ]
 [ ! -e /etc/nginx/sites-enabled/nekudev.com ]

@@ -334,6 +334,9 @@ impl Database {
             }
             settings.theme = "Classic Legacy".into();
             self.save_settings(&settings)?;
+            // Before the history: failing there must not repeat this next time
+            // and undo settings the user has changed since.
+            self.set_meta("legacy_imported", "true")?;
             imported = true;
         }
 

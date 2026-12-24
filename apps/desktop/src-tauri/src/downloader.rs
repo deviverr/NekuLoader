@@ -20,6 +20,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    cookies,
     models::{
         AppSettings, DownloadJob, JobEvent, JobLogEvent, JobStatus, MediaKind, MediaPreview,
         Provider,
@@ -112,6 +113,8 @@ pub async fn inspect_link(
         });
     }
 
+    let mut settings = settings.clone();
+    let _cookies = cookies::isolate(&mut settings, app_data)?;
     let yt_dlp = toolchain.yt_dlp.as_deref().expect("checked above");
     let mut command = Command::new(yt_dlp);
     command.args([
@@ -123,6 +126,8 @@ pub async fn inspect_link(
         "--no-update",
         "--skip-download",
         "--dump-single-json",
+        EXTRACTORS[0],
+        EXTRACTORS[1],
         "--no-warnings",
     ]);
     // Collections list their entries without resolving each one; a full
@@ -132,7 +137,7 @@ pub async fn inspect_link(
     } else {
         command.arg("--no-playlist");
     }
-    command.args(cookie_args(settings));
+    command.args(cookie_args(&settings));
     if let Some((name, path)) = &toolchain.js_runtime {
         command
             .arg("--js-runtimes")
@@ -184,7 +189,7 @@ pub async fn inspect_link(
         .map_err(|error| format!("Could not collect yt-dlp metadata: {error}"))??;
     let stderr = stderr_task.await.unwrap_or_default();
     if !status.success() {
-        return Err(clean_error(&stderr));
+        return Err(friendly_error(&stderr));
     }
     let data: Value = serde_json::from_slice(&stdout)
         .map_err(|error| format!("The provider returned invalid metadata: {error}"))?;
@@ -226,14 +231,23 @@ pub async fn run_job(
 ) {
     let output_dir = PathBuf::from(&job.request.output_dir);
     let work = staging::folder(&output_dir, &job.id);
-    let result = run_job_inner(&mut job, &work, &database, &app, &app_data, &token).await;
+    let mut uses_spotdl = false;
+    let result =
+        run_job_inner(&mut job, &work, &database, &app, &app_data, &token, &mut uses_spotdl).await;
     // A paused job continues from its partial files; anything else is done
     // with them. Tracks SpotDL finished before a cancel are kept.
     if !(result.is_err() && *paused.lock().await) {
-        if token.is_cancelled() {
-            staging::promote(&work, &output_dir, true);
+        if uses_spotdl
+            && token.is_cancelled()
+            && let Err(error) = staging::promote(&work, &output_dir, true)
+        {
+            log::warn!("{error}");
         }
         staging::discard(&work);
+    }
+    // A retry skips what this job already delivered, unless it starts afresh.
+    if token.is_cancelled() && !*paused.lock().await || matches!(&result, Ok(None)) {
+        forget_delivered(&app_data, &job.id);
     }
     match result {
         Ok(note) => {
@@ -292,6 +306,7 @@ async fn run_job_inner(
     app: &AppHandle,
     app_data: &Path,
     token: &CancellationToken,
+    uses_spotdl: &mut bool,
 ) -> Result<Option<String>, String> {
     // Re-detect at execution time instead of trusting the provider supplied by
     // the webview. This is the routing boundary that guarantees Spotify,
@@ -304,9 +319,10 @@ async fn run_job_inner(
     }
 
     let tools = tooling::discover(app_data);
-    let settings = database
+    let mut settings = database
         .load_settings(AppSettings::defaults(&crate::home_directory()))
         .unwrap_or_else(|_| AppSettings::defaults(&crate::home_directory()));
+    let _cookies = cookies::isolate(&mut settings, app_data)?;
     std::fs::create_dir_all(&job.request.output_dir)
         .map_err(|error| format!("Cannot create output folder: {error}"))?;
 
@@ -319,8 +335,8 @@ async fn run_job_inner(
 
     let collection = is_collection(job);
     let output_dir = PathBuf::from(&job.request.output_dir);
-    let started_at = std::time::SystemTime::now() - Duration::from_secs(2);
-    if backend == DownloadBackend::SpotDl {
+    *uses_spotdl = backend == DownloadBackend::SpotDl;
+    if *uses_spotdl {
         staging::prepare_tagged(work)?;
     } else {
         staging::prepare(work)?;
@@ -331,9 +347,16 @@ async fn run_job_inner(
         attempt += 1;
         let (command, backend) =
             build_download_command(job, work, &job.request.provider, &tools, app_data, &settings)?;
+        let deliver = |file: PathBuf| {
+            let relative = file
+                .strip_prefix(work)
+                .map_err(|_| "yt-dlp reported a file outside its working folder".to_string())?;
+            let album_folder = relative.components().count() > 1;
+            staging::deliver(&file, &output_dir.join(relative), album_folder)
+        };
         set_stage(job, database, app, JobStatus::Downloading, backend.running_stage())?;
         let mut item = (0_usize, 0_usize);
-        let outcome = run_streaming(command, backend.label(), job, database, app, token, &mut files, |job, line| {
+        let outcome = run_streaming(command, backend.label(), job, database, app, token, &mut files, deliver, |job, line| {
             if let Some(position) = parse_item(line) {
                 item = position;
                 job.stage = format!("Track {} of {}", position.0, position.1);
@@ -359,14 +382,7 @@ async fn run_job_inner(
             true
         })
         .await;
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                // Stopped part-way: the tracks already in place are finished.
-                finish_artwork(job, &files, started_at).await;
-                return Err(error);
-            }
-        };
+        let outcome = outcome?;
         if attempt >= 2 || outcome.success || !is_transient_refusal(&outcome.tail) {
             break outcome;
         }
@@ -374,9 +390,9 @@ async fn run_job_inner(
     };
 
     if backend == DownloadBackend::SpotDl {
-        staging::promote(work, &output_dir, !outcome.success);
+        files = staging::promote(work, &output_dir, !outcome.success)?;
     }
-    finish_artwork(job, &files, started_at).await;
+    remember_output(job, files.first());
     if outcome.success && outcome.errors == 0 {
         return Ok(None);
     }
@@ -390,10 +406,17 @@ async fn run_job_inner(
         )));
     }
     if backend == DownloadBackend::SpotDl {
+        *uses_spotdl = false;
         set_stage(job, database, app, JobStatus::Preparing, "SpotDL failed; trying public catalog matching")?;
         return run_catalog_job(job, work, database, app, app_data, token, &tools, &settings).await;
     }
     Err(friendly_error(&outcome.tail))
+}
+
+fn remember_output(job: &mut DownloadJob, file: Option<&PathBuf>) {
+    if job.output_path.is_none() {
+        job.output_path = file.map(|path| path.to_string_lossy().into_owned());
+    }
 }
 
 fn set_stage(
@@ -428,9 +451,10 @@ struct StreamOutcome {
 /// Runs a downloader process, streaming stdout and stderr into the job log
 /// and handing stdout lines to `on_stdout`, which returns true when it changed
 /// the job. Paths of finished tracks are added to `files` as they arrive, so
-/// they are known even when the run is stopped. Database writes and events are throttled to [`FLUSH_INTERVAL`].
+/// they are known even when the run is stopped; `deliver` moves each one to its
+/// place first. Database writes and events are throttled to [`FLUSH_INTERVAL`].
 #[allow(clippy::too_many_arguments)]
-async fn run_streaming<R: tauri::Runtime, F>(
+async fn run_streaming<R: tauri::Runtime, D, F>(
     mut command: Command,
     label: &str,
     job: &mut DownloadJob,
@@ -438,15 +462,23 @@ async fn run_streaming<R: tauri::Runtime, F>(
     app: &AppHandle<R>,
     token: &CancellationToken,
     files: &mut Vec<PathBuf>,
+    deliver: D,
     mut on_stdout: F,
 ) -> Result<StreamOutcome, String>
 where
+    D: Fn(PathBuf) -> Result<PathBuf, String>,
     F: FnMut(&mut DownloadJob, &str) -> bool,
 {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // yt-dlp reports finished files relative to the folder it runs in.
+    let base = command
+        .as_std()
+        .get_current_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
     let mut child = process::spawn(&mut command)
         .map_err(|error| format!("Could not start {label}: {error}"))?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
@@ -477,6 +509,14 @@ where
         tokio::select! {
             _ = token.cancelled() => {
                 terminate_tree(&mut child).await;
+                // A track that was finished just before still counts.
+                while let Ok(Some((is_stderr, line))) =
+                    timeout(Duration::from_secs(1), receiver.recv()).await
+                {
+                    if !is_stderr && let Some(path) = line.strip_prefix(FILE_MARKER) {
+                        files.push(deliver(base.join(path))?);
+                    }
+                }
                 return Err("Download stopped".into());
             }
             message = receiver.recv() => {
@@ -488,8 +528,14 @@ where
                 if !is_stderr && on_stdout(job, &line) {
                     dirty = true;
                 }
-                if let Some(path) = line.strip_prefix(FILE_MARKER) {
-                    files.push(PathBuf::from(path));
+                if !is_stderr && let Some(path) = line.strip_prefix(FILE_MARKER) {
+                    match deliver(base.join(path)) {
+                        Ok(file) => files.push(file),
+                        Err(error) => {
+                            terminate_tree(&mut child).await;
+                            return Err(error);
+                        }
+                    }
                 }
                 if line.starts_with(FILE_MARKER)
                     || line.starts_with("[ExtractAudio] Destination:")
@@ -624,7 +670,7 @@ async fn run_catalog_job(
     let path_env = managed_path(tools, app_data)?;
     let mut missing = Vec::<String>::new();
     let mut last_failure = String::new();
-    let name_limit = name_limit(&folder, work);
+    let name_limit = name_limit(&folder);
 
     for (index, track) in catalog.tracks.iter().enumerate() {
         if token.is_cancelled() {
@@ -642,13 +688,14 @@ async fn run_catalog_job(
         job.progress = index as f64 / total as f64 * 100.0;
         set_stage(job, database, app, JobStatus::Downloading, &job.stage.clone())?;
         if target.is_file() {
+            remember_output(job, Some(&target));
             continue;
         }
 
-        let started_at = std::time::SystemTime::now() - Duration::from_secs(2);
         // Never silently relax a known catalog duration: an unrelated live
         // version or remix must not be tagged as the requested recording.
         let mut attempts = VecDeque::from([(track.duration_seconds.filter(|d| *d > 0), false)]);
+        let mut finished = Vec::new();
         while let Some((duration, retried)) = attempts.pop_front() {
             let mut command = Command::new(&yt_dlp);
             command.env("PATH", &path_env);
@@ -660,6 +707,8 @@ async fn run_catalog_job(
                 "--no-plugin-dirs",
                 "--no-exec",
                 "--no-update",
+                EXTRACTORS[0],
+                EXTRACTORS[1],
                 "--no-playlist",
                 "--windows-filenames",
                 "--socket-timeout",
@@ -701,16 +750,19 @@ async fn run_catalog_job(
             } else {
                 format!("ytsearch1:{}", track.search_query())
             };
-            command.args(location_args(&folder, work));
+            command.args(["--progress", "--no-quiet", "--print", FILE_REPORT]);
+            // Catalog names never reach yt-dlp: it would replace `$NAME`, `%NAME%`
+            // and a leading `~` in them. The file gets its real name afterwards.
             command
+                .current_dir(work)
                 .arg("-o")
-                .arg(format!("{}.%(ext)s", base.replace('%', "%%")))
+                .arg(format!("{index}-%(id)s.%(ext)s"))
                 .arg("--")
                 .arg(query);
 
             let slice = 100.0 / total as f64;
             let offset = index as f64 * slice;
-            let outcome = run_streaming(command, "yt-dlp", job, database, app, token, &mut Vec::new(), |job, line| {
+            let outcome = run_streaming(command, "yt-dlp", job, database, app, token, &mut finished, Ok, |job, line| {
                 let Some((percent, speed, eta)) = parse_progress(line) else {
                     return false;
                 };
@@ -720,9 +772,10 @@ async fn run_catalog_job(
                 true
             })
             .await?;
-            if target.is_file() {
+            if finished.last().is_some_and(|file| file.is_file()) {
                 break;
             }
+            finished.clear();
             staging::clear(work);
             if !outcome.tail.trim().is_empty() {
                 last_failure = outcome.tail.clone();
@@ -736,10 +789,10 @@ async fn run_catalog_job(
             }
         }
 
-        if !target.is_file() {
+        let Some(file) = finished.pop() else {
             missing.push(track.search_query());
             continue;
-        }
+        };
         if job.request.embed_metadata {
             let tags = tagging::CatalogTags {
                 title: track.title.clone(),
@@ -756,14 +809,15 @@ async fn run_catalog_job(
                 },
                 track_number: (catalog.kind == MediaKind::Album).then_some(position),
             };
-            let path = target.clone();
+            let path = file.clone();
             if let Ok(Err(error)) =
                 tokio::task::spawn_blocking(move || tagging::write_catalog_tags(&path, &tags)).await
             {
                 log::warn!("Tagging a finished track failed: {error}");
             }
         }
-        finish_artwork(job, &[target], started_at).await;
+        let placed = staging::deliver(&file, &target, collection)?;
+        remember_output(job, Some(&placed));
     }
 
     if missing.len() == total {
@@ -783,7 +837,7 @@ async fn run_catalog_job(
 }
 
 /// Square-crops thumbnails (YouTube serves album art letterboxed in a 16:9
-/// frame) and keeps them on disk for [`finalize_artwork`]. WAV cannot take an
+/// frame) and keeps them on disk for [`staging::deliver`]. WAV cannot take an
 /// embedded picture from yt-dlp, so it is embedded afterwards instead.
 fn artwork_args(format: &str) -> Vec<&'static str> {
     let mut args = vec![
@@ -799,43 +853,6 @@ fn artwork_args(format: &str) -> Vec<&'static str> {
         args.insert(0, "--embed-thumbnail");
     }
     args
-}
-
-async fn finish_artwork(job: &DownloadJob, files: &[PathBuf], since: std::time::SystemTime) {
-    if !job.request.embed_artwork || files.is_empty() {
-        return;
-    }
-    let root = PathBuf::from(&job.request.output_dir);
-    let files = files.to_vec();
-    let _ = tokio::task::spawn_blocking(move || finalize_artwork(&root, &files, since)).await;
-}
-
-/// Embeds kept thumbnails where yt-dlp could not (WAV), promotes one per album
-/// folder to `cover.jpg` for players that read folder art, and removes the
-/// rest. Only looks next to tracks this job finished, because other jobs may be
-/// working in the same folder, and only at images written since `since`.
-fn finalize_artwork(root: &Path, files: &[PathBuf], since: std::time::SystemTime) {
-    for audio in files {
-        let image = audio.with_extension("jpg");
-        let is_new = std::fs::metadata(&image)
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|modified| modified >= since);
-        if !is_new || !audio.is_file() {
-            continue;
-        }
-        if audio.extension().is_some_and(|ext| ext == "wav")
-            && let Ok(bytes) = std::fs::read(&image)
-            && let Err(error) = tagging::embed_cover(audio, bytes)
-        {
-            log::warn!("Embedding artwork into a WAV file failed: {error}");
-        }
-        let cover = audio.with_file_name("cover.jpg");
-        if audio.parent() != Some(root) && !cover.exists() {
-            let _ = std::fs::rename(&image, &cover);
-        } else {
-            let _ = std::fs::remove_file(&image);
-        }
-    }
 }
 
 /// YouTube intermittently refuses media requests with 403 even for a healthy
@@ -859,31 +876,10 @@ async fn retry_pause(
     }
 }
 
-/// Windows tools reject paths over 260 characters. Leaves room for the longer
-/// of the final and the working folder, plus temporary suffixes.
-fn name_limit(folder: &Path, work: &Path) -> usize {
-    let longest = [folder, work]
-        .iter()
-        .map(|path| path.to_string_lossy().chars().count())
-        .max()
-        .unwrap_or_default();
-    235_usize.saturating_sub(longest).clamp(40, 150)
-}
-
-/// Where yt-dlp works and where it puts finished files. It moves a track to
-/// `home` only after conversion, tagging and artwork have all succeeded.
-fn location_args(home: &Path, work: &Path) -> [OsString; 4] {
-    let labelled = |label: &str, path: &Path| {
-        let mut value = OsString::from(label);
-        value.push(path);
-        value
-    };
-    [
-        OsString::from("-P"),
-        labelled("home:", home),
-        OsString::from("-P"),
-        labelled("temp:", work),
-    ]
+/// Many Windows programs reject paths over 260 characters.
+fn name_limit(folder: &Path) -> usize {
+    let length = folder.to_string_lossy().chars().count();
+    235_usize.saturating_sub(length).clamp(40, 150)
 }
 
 fn output_extension(format: &str) -> &str {
@@ -945,8 +941,17 @@ fn friendly_error(tail: &str) -> String {
     if lowered.contains("ffmpeg") && lowered.contains("not found") {
         return "FFmpeg is missing. Open Settings → Components.".into();
     }
-    if lowered.contains("could not copy") && lowered.contains("cookie") {
+    if lowered.contains("could not copy") && lowered.contains("cookie")
+        || lowered.contains("dpapi")
+        || lowered.contains("failed to decrypt")
+    {
         return "The browser's cookie database is locked or encrypted. Close the browser, or use Firefox or a cookies.txt file instead.".into();
+    }
+    if ["getaddrinfo", "failed to resolve", "timed out", "network is unreachable", "connection refused"]
+        .iter()
+        .any(|sign| lowered.contains(sign))
+    {
+        return "No internet connection, or the site is not responding.".into();
     }
     clean_error(tail)
 }
@@ -1035,7 +1040,7 @@ fn build_download_command(
 ) -> Result<(Command, DownloadBackend), String> {
     let backend = backend_for_provider(provider)?;
     let mut command = match backend {
-        DownloadBackend::YtDlp => build_ytdlp_command(job, work, tools, settings)?,
+        DownloadBackend::YtDlp => build_ytdlp_command(job, work, tools, app_data, settings)?,
         DownloadBackend::SpotDl => build_spotdl_command(job, work, tools, settings)?,
         DownloadBackend::Catalog => {
             return Err("Catalog providers are downloaded track by track".into());
@@ -1049,6 +1054,7 @@ fn build_ytdlp_command(
     job: &DownloadJob,
     work: &Path,
     tools: &Toolchain,
+    app_data: &Path,
     settings: &AppSettings,
 ) -> Result<Command, String> {
     let yt_dlp = tools
@@ -1062,9 +1068,9 @@ fn build_ytdlp_command(
     let collection = is_collection(job);
     let template = if collection {
         if job.request.track_numbers {
-            "%(playlist_title,album).70s/%(playlist_index,track_number)03d - %(title,track).90s.%(ext)s"
+            "%(playlist_title,album).60s/%(playlist_index,track_number)03d - %(title,track).80s.%(ext)s"
         } else {
-            "%(playlist_title,album).70s/%(title,track).90s.%(ext)s"
+            "%(playlist_title,album).60s/%(title,track).80s.%(ext)s"
         }
     } else {
         "%(title,track).120s.%(ext)s"
@@ -1080,8 +1086,9 @@ fn build_ytdlp_command(
         "--no-plugin-dirs",
         "--no-exec",
         "--no-update",
+        EXTRACTORS[0],
+        EXTRACTORS[1],
         "--continue",
-        "--no-overwrites",
         "--windows-filenames",
         "--socket-timeout",
         "30",
@@ -1090,9 +1097,14 @@ fn build_ytdlp_command(
         "--fragment-retries",
         "10",
     ]);
-    // No download archive: it remembered tracks the user had since deleted
-    // and silently skipped them. With a fixed --audio-format yt-dlp already
-    // recognises an existing converted file and skips it without downloading.
+    // Delivered tracks leave the working folder, so a resumed or retried job
+    // needs this list to skip them. It is this job's own: a shared one kept
+    // skipping tracks the user had since deleted.
+    let archive = delivered_list(app_data, &job.id);
+    if let Some(folder) = archive.parent() {
+        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    }
+    command.arg("--download-archive").arg(archive);
     command.args([
         "-x",
         "--audio-format",
@@ -1117,7 +1129,7 @@ fn build_ytdlp_command(
         "--progress-template",
         PROGRESS_TEMPLATE,
     ]);
-    command.args(["--progress", "--no-quiet", "--print", "after_move:neku-file|%(filepath)s"]);
+    command.args(["--progress", "--no-quiet", "--print", FILE_REPORT]);
     if collection {
         command.args(["--yes-playlist", "--ignore-errors"]);
         // Album order survives in players even without numbered filenames,
@@ -1133,13 +1145,25 @@ fn build_ytdlp_command(
     } else {
         command.arg("--no-playlist");
     }
-    command.args(location_args(Path::new(&job.request.output_dir), work));
+    // The folder is where yt-dlp runs, not an argument, because it would expand
+    // variables in an argument.
     command
+        .current_dir(work)
         .arg("-o")
         .arg(template)
         .arg("--")
         .arg(&job.request.url);
     Ok(command)
+}
+
+fn delivered_list(app_data: &Path, job_id: &str) -> PathBuf {
+    let id: String = job_id.chars().filter(char::is_ascii_alphanumeric).collect();
+    app_data.join("delivered").join(format!("{id}.txt"))
+}
+
+/// Lets the job download everything again.
+pub fn forget_delivered(app_data: &Path, job_id: &str) {
+    let _ = std::fs::remove_file(delivered_list(app_data, job_id));
 }
 
 fn build_spotdl_command(
@@ -1372,6 +1396,10 @@ fn append_bounded_tail(tail: &mut Vec<u8>, chunk: &[u8], limit: usize) {
 const PROGRESS_MARKER: &str = "neku-progress|";
 /// Printed by yt-dlp with the final path once a track is completely done.
 const FILE_MARKER: &str = "neku-file|";
+const FILE_REPORT: &str = "after_move:neku-file|%(filepath)s";
+/// The generic extractor would follow a redirect to any address, including
+/// ones inside the user's own network.
+const EXTRACTORS: [&str; 2] = ["--use-extractors", "all,-generic"];
 const PROGRESS_TEMPLATE: &str =
     "download:neku-progress|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s";
 
@@ -1424,7 +1452,7 @@ mod tests {
         let app = tauri::test::mock_app();
         let mut files = Vec::new();
         let outcome = super::run_streaming(super::Command::new(&executable), "fake yt-dlp", &mut job,
-            &db, app.handle(), &super::CancellationToken::new(), &mut files, |job, line| {
+            &db, app.handle(), &super::CancellationToken::new(), &mut files, Ok, |job, line| {
                 if let Some((percent, _, _)) = super::parse_progress(line) { job.progress = percent; true } else { false }
             }).await.unwrap();
         assert!(outcome.success); // yt-dlp can exit 0 despite an unavailable entry.
@@ -1536,27 +1564,9 @@ mod tests {
     fn shortened_names_do_not_end_in_a_dot_or_space() {
         assert_eq!(sanitize_file_name("Vol. 2", 5), "Vol");
         assert_eq!(sanitize_file_name("Привет мир", 6), "Привет");
-        let limit = name_limit(&Path::new("C:/").join("m".repeat(120)), Path::new("C:/m/.nekuloader/x"));
+        let limit = name_limit(&Path::new("C:/").join("m".repeat(120)));
         assert!(limit < 150);
-        assert_eq!(name_limit(&Path::new("C:/").join("m".repeat(400)), Path::new("x")), 40);
-    }
-
-    #[test]
-    fn artwork_is_matched_by_the_whole_title_and_only_for_own_tracks() {
-        let root = std::env::temp_dir().join(format!("neku-art-{}", uuid::Uuid::new_v4()));
-        let album = root.join("Album");
-        std::fs::create_dir_all(&album).unwrap();
-        let own = album.join("01 - Mr. Brightside.mp3");
-        for file in [&own, &album.join("02 - Other.mp3")] {
-            std::fs::write(file, b"x").unwrap();
-            std::fs::write(file.with_extension("jpg"), b"art").unwrap();
-        }
-        finalize_artwork(&root, std::slice::from_ref(&own), std::time::SystemTime::UNIX_EPOCH);
-        assert!(album.join("cover.jpg").is_file());
-        assert!(!own.with_extension("jpg").exists());
-        // Another job may still need this one.
-        assert!(album.join("02 - Other.jpg").is_file());
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(name_limit(&Path::new("C:/").join("m".repeat(400))), 40);
     }
 
     #[test]
@@ -1571,16 +1581,19 @@ mod tests {
             js_runtime: None,
         };
         let settings = AppSettings::defaults("/home/neku");
-        let command = build_ytdlp_command(&job, Path::new("/tmp/music/.nekuloader/x"), &tools, &settings).unwrap();
+        let work = Path::new("/tmp/music/.nekuloader/x");
+        let app_data = std::env::temp_dir().join(format!("neku-args-{}", uuid::Uuid::new_v4()));
+        let command = build_ytdlp_command(&job, work, &tools, &app_data, &settings).unwrap();
         let args: Vec<String> = command
             .as_std()
             .get_args()
             .map(|value| value.to_string_lossy().into_owned())
             .collect();
-        assert!(args.contains(&"home:/tmp/music".to_string()));
-        assert!(args.contains(&"temp:/tmp/music/.nekuloader/x".to_string()));
-        // yt-dlp ignores both folders when the template is an absolute path.
+        assert_eq!(command.as_std().get_current_dir(), Some(work));
+        // It must not even know the music folder.
+        assert!(!args.iter().any(|value| value.contains("/tmp/music")));
         assert_eq!(args[args.len() - 3], "%(title,track).120s.%(ext)s");
+        std::fs::remove_dir_all(app_data).unwrap();
         assert_eq!(argument_value(&args, "--encoding"), Some("utf-8"));
     }
 
@@ -1672,6 +1685,7 @@ mod tests {
             updated_at: now,
             recent_log: Vec::new(),
             unavailable_tracks: 0,
+            output_path: None,
         }
     }
 }

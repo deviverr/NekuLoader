@@ -83,12 +83,13 @@ export function StatusChip({ status }: { status: JobStatus }) {
  * Progress rendered as a run of block glyphs. `width` on the fill clips a
  * duplicate row of solid blocks over the empty track.
  */
-export function Progress({ value, cells = 28 }: { value: number; cells?: number }) {
+export function Progress({ value, label, cells = 28 }: { value: number; label: string; cells?: number }) {
   const clamped = Math.max(0, Math.min(100, value));
   return (
     <div
       className="progress"
       role="progressbar"
+      aria-label={label}
       aria-valuenow={Math.round(clamped)}
       aria-valuemin={0}
       aria-valuemax={100}

@@ -14,6 +14,9 @@ import type { DownloadJob } from "../../types";
 import "./queue.css";
 
 const RUNNING = ["preparing", "downloading", "converting"];
+/** Already started by the user; the app begins it as soon as it can. */
+const isWaiting = (job: DownloadJob) =>
+  job.status === "queued" && job.stage.startsWith("Waiting for");
 const RESTARTABLE = ["queued", "paused", "interrupted", "failed", "cancelled"];
 
 export function QueueView({
@@ -32,6 +35,7 @@ export function QueueView({
   const waiting = jobs.filter((job) =>
     ["queued", "paused", "interrupted"].includes(job.status),
   );
+  const startable = waiting.filter((job) => !isWaiting(job));
   const completed = jobs.filter((job) => job.status === "completed");
   const finished = jobs.filter((job) => ["completed", "cancelled"].includes(job.status));
 
@@ -63,13 +67,13 @@ export function QueueView({
           title={t("queue.title")}
           aside={<span className="muted">{t("ui.177")} </span>}
         />
-        {(waiting.length > 0 || finished.length > 0) && (
+        {(startable.length > 0 || finished.length > 0) && (
           <div className="setting-actions">
-            {waiting.length > 0 && (
+            {startable.length > 0 && (
               <button
                 type="button"
                 className="button button--primary"
-                onClick={() => void each([...waiting].reverse(), api.startJob)}
+                onClick={() => void each([...startable].reverse(), api.startJob)}
               >
                 {t("Start all")}
               </button>
@@ -120,7 +124,8 @@ function JobRow({
   const running = RUNNING.includes(job.status);
   const partial =
     job.status === "completed" && (job.unavailableTracks ?? 0) > 0;
-  const restartable = RESTARTABLE.includes(job.status) || partial;
+  const waiting = isWaiting(job);
+  const restartable = (RESTARTABLE.includes(job.status) && !waiting) || partial;
   // Live lines win; the snapshot on the job hydrates a cold load.
   const lines = log ?? job.recentLog ?? [];
 
@@ -142,7 +147,7 @@ function JobRow({
           <StatusChip status={job.status} />
         </div>
 
-        <Progress value={job.progress} />
+        <Progress label={job.title} value={job.progress} />
 
         <div className="job__meta">
           <span>{t(job.stage)}</span>
@@ -164,8 +169,7 @@ function JobRow({
               aria-expanded={showLog}
               onClick={() => setShowLog((value) => !value)}
             >
-              {showLog ? "▾" : "▸"} {t("ui.180")} {lines.length}{" "}
-              {t("ui.181")}{" "}
+              {showLog ? "▾" : "▸"} {t("Log (lines: {0})", lines.length)}
             </button>
             {showLog && (
               <>
@@ -184,7 +188,7 @@ function JobRow({
       </div>
 
       <div className="job__actions">
-        {running && (
+        {(running || waiting) && (
           <IconButton
             glyph="❚❚"
             label={t("ui.183")}
@@ -203,7 +207,7 @@ function JobRow({
           <IconButton
             glyph="⌂"
             label={t("Show in folder")}
-            onClick={act(() => api.reveal(job.request.outputDir))}
+            onClick={act(() => (job.outputPath ? api.reveal(job.outputPath) : api.openOutputFolder()))}
           />
         )}
         <IconButton

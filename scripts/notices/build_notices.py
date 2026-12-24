@@ -57,6 +57,13 @@ UPSTREAM = {
 }
 
 
+BUNDLED = (
+    ("rust-standard-library", "1.95.0", "MIT OR Apache-2.0"),
+    ("webview2-loader", "1.0.3650.58", "BSD-3-Clause"),
+    ("nsis", "3.11", "Zlib"),
+)
+
+
 def upstream(name: str) -> Path | None:
     for pattern, folder in UPSTREAM.items():
         if name == pattern or (pattern.endswith("*") and name.startswith(pattern[:-1])):
@@ -122,6 +129,13 @@ def main() -> None:
                     f"Upstream: https://crates.io/api/v1/crates/{name}/{version}/download\n"
                     f"SHA-256: {hashlib.sha256(archive.read_bytes()).hexdigest()}\n"
                 )
+
+    # Parts of the shipped programs that no package manager lists.
+    for name, version, licence in BUNDLED:
+        texts = sorted(path for path in (HERE / "texts" / name).iterdir() if path.is_file())
+        for text in texts:
+            files[f"dependency-license-texts/bundled-{name}-{version}/{text.name}"] = text.read_bytes()
+        inventory.append(("bundled", name, version, licence, len(texts)))
 
     table = io.StringIO()
     writer = csv.writer(table, lineterminator="\n")

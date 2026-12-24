@@ -44,7 +44,7 @@
   position: relative;
   z-index: 20;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
   align-items: center;
   gap: 14px;
   height: 30px;
@@ -57,6 +57,22 @@
   color: var(--text-faint);
   font-size: 10px;
   letter-spacing: 0.34em;
+}
+
+.topbar__queue {
+  height: 22px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.topbar__queue:hover {
+  border-color: var(--cyan);
 }
 
 .topbar__version {

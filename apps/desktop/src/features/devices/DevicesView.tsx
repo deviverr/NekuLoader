@@ -179,7 +179,7 @@ function AndroidPanel({
                     device.state === "device" ? "chip chip--completed" : "chip"
                   }
                 >
-                  {device.state}
+                  {t(device.state)}
                 </span>
               </label>
             ))}
@@ -243,6 +243,7 @@ function AndroidPanel({
             {transfer && (
               <div className="transfer-progress">
                 <Progress
+                  label={t("Progress")}
                   value={
                     (transfer.completed / Math.max(transfer.total, 1)) * 100
                   }

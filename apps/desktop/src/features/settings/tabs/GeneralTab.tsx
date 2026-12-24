@@ -66,7 +66,7 @@ export function GeneralTab({
             type="button"
             className="button"
             onClick={async () => {
-              const folder = await api.chooseFolder();
+              const folder = await api.chooseFolder(t("Choose download folder"));
               if (folder) onEdit({ outputDir: folder });
             }}
           >
@@ -137,7 +137,7 @@ export function GeneralTab({
             type="button"
             className="button"
             onClick={async () => {
-              const folder = await api.chooseFolder();
+              const folder = await api.chooseFolder(t("Choose download folder"));
               if (!folder || draft.musicFolders.includes(folder)) return;
               await applyAndRescan({
                 musicFolders: [...draft.musicFolders, folder],
@@ -235,7 +235,7 @@ export function GeneralTab({
                 type="button"
                 className="button"
                 onClick={async () => {
-                  const chosen = await api.chooseCookieFile();
+                  const chosen = await api.chooseCookieFile(t("Choose cookies.txt"));
                   if (chosen) onEdit({ cookieFile: chosen });
                 }}
               >

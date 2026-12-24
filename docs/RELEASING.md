@@ -11,9 +11,11 @@ NekuLoader 3.2 is in beta. A version is called stable only when every published 
 | macOS 14 (Apple silicon) | `.app` and `.dmg` |
 | macOS 15 Intel | `.app` and `.dmg` |
 | Ubuntu 22.04 | `.deb` and `.rpm` |
-| Windows 2022 | NSIS |
+| Windows 2022 | NSIS installer from `apps/desktop/installer` |
 
-`draft-release`, the only job that may write, then creates a draft release with the packages, the licence files, `SHA256SUMS.txt` and the notes from `docs/releases/<tag>.md` (which must exist). Tags with a suffix such as `-beta.1` become pre-releases. A person checks the draft and publishes it.
+`draft-release`, the only job that may write, then creates a draft release with the packages, the licence files, `SHA256SUMS.txt` and the notes from `docs/releases/<tag>.md` (which must exist and contain no `@@` placeholder). Tags with a suffix such as `-beta.1` become pre-releases. A person checks the draft and publishes it.
+
+The Windows installer is made by `npm run installer` after `npm run tauri build -- --no-bundle -- --locked`. The script is the project's own and uses only NSIS 3.11 itself, so nothing is downloaded while packaging. It keeps the folder, shortcuts and registry keys of the 3.2 alphas and installs over them. Do not use `--bundles nsis`: Tauri would fetch NSIS and an extra plug-in.
 
 An AppImage is not built because it would redistribute LGPL system libraries without their notices. An MSI is not built because it does not accept versions such as `3.2.0-beta.1`.
 
@@ -141,7 +143,7 @@ these GitHub-hosted runner secrets.
 
 ## Local verification — 2026-11-10
 
-Selected project base: `/Users/dev/Projects/NekuLoader/recovered-src` (alpha.2).
+Selected project base: `~/Projects/NekuLoader/recovered-src` (alpha.2).
 The older KINGSTON worktree is preserved separately. Added first-run Components
 selection, dialog keyboard focus containment/restoration, audio stop/unload when
 clearing/removing the final track, pause/seek position checkpoints, and active-row
@@ -156,7 +158,7 @@ compiled successfully. Packaging is a separate verification step; do not infer
 signing, notarization, platform smoke tests, or public release from compilation.
 
 The static landing page is in `apps/site`. Its uploaded staging copy at
-`/home/nekudev/nekuloader-release-20261110` on the VPS has matching HTML SHA-256.
+`~/nekuloader-release-20261110` on the VPS has matching HTML SHA-256.
 Activated on 2026-11-10 using the authorized administrator session. Public HTTPS
 and direct-origin HTTPS return 200, the no-slash path redirects to /nekuloader/,
 and the public HTML hash matches the local source. Let’s Encrypt renewal is enabled.

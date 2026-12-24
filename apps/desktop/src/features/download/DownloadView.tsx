@@ -311,7 +311,7 @@ export function DownloadView({
             {preview.album && <p className="muted">{preview.album}</p>}
             {preview.trackCount ? (
               <p className="muted">
-                {preview.trackCount} {preview.trackCount === 1 ? t("download.track") : t("download.tracks")}
+                {t("Tracks: {0}", preview.trackCount)}
               </p>
             ) : null}
             {!capability.canDownload && <Notice tone="warning">{t(capability.description)}</Notice>}
@@ -363,7 +363,7 @@ export function DownloadView({
               type="button"
               className="output-path"
               onClick={async () => {
-                const chosen = await api.chooseFolder();
+                const chosen = await api.chooseFolder(t("Choose download folder"));
                 if (chosen) await persist({ ...settings, outputDir: chosen });
               }}
             >

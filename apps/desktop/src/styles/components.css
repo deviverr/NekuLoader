@@ -350,7 +350,8 @@ input[type="color"] {
   position: fixed;
   right: 16px;
   bottom: 16px;
-  z-index: 30;
+  /* Above the windows (40), whose backdrop would dim it and catch its clicks. */
+  z-index: 50;
   display: grid;
   gap: 8px;
   width: min(340px, calc(100vw - 32px));

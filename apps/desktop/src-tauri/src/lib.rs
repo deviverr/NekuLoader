@@ -1,5 +1,6 @@
 mod folder_icons;
 mod artwork;
+mod cookies;
 mod devices;
 mod downloader;
 mod library;
@@ -35,6 +36,7 @@ use models::{
 use share::{ShareInfo, ShareManager};
 use storage::Database;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -232,6 +234,7 @@ fn queue_download(
         updated_at: now,
         recent_log: Vec::new(),
         unavailable_tracks: 0,
+        output_path: None,
     };
     state.database.save_job(&job)?;
     Ok(job)
@@ -315,6 +318,17 @@ fn delete_custom_theme(name: String, state: State<'_, AppState>) -> Result<(), S
     state.database.delete_custom_theme(&name)
 }
 
+/// Opens the download folder itself; revealing it would open its parent.
+#[tauri::command]
+fn open_output_folder(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let folder = state.settings()?.output_dir;
+    std::fs::create_dir_all(&folder)
+        .map_err(|error| format!("Cannot create output folder: {error}"))?;
+    app.opener()
+        .open_path(folder, None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command(rename_all = "camelCase")]
 async fn start_job(job_id: String, app: AppHandle) -> Result<(), String> {
     launch_or_wait(app, job_id).await
@@ -346,6 +360,7 @@ async fn launch_or_wait(app: AppHandle, job_id: String) -> Result<(), String> {
     job.status = JobStatus::Queued;
     job.error = None;
     job.unavailable_tracks = 0;
+    job.output_path = None;
     job.progress = 0.0;
     job.speed.clear();
     job.eta.clear();
@@ -489,6 +504,7 @@ async fn remove_job(job_id: String, state: State<'_, AppState>) -> Result<(), St
     remove_pending(&state, &job_id).await;
     if let Some(job) = state.database.get_job(&job_id)? {
         staging::discard(&staging::folder(&PathBuf::from(&job.request.output_dir), &job.id));
+        downloader::forget_delivered(&state.app_data, &job.id);
     }
     state.database.delete_job(&job_id)
 }
@@ -544,9 +560,10 @@ async fn start_wifi_share(
     state: State<'_, AppState>,
 ) -> Result<ShareInfo, String> {
     let files = authorize_files(&state, &files)?;
+    let language = state.settings()?.language;
     state
         .share
-        .start(files, state.app_data.join("share-cache"))
+        .start(files, state.app_data.join("share-cache"), &language)
         .await
 }
 
@@ -676,6 +693,7 @@ pub fn run() {
                 });
             // Copies left behind if the app was closed while sharing.
             let _ = std::fs::remove_dir_all(app_data.join("share-cache"));
+            cookies::clean_up(&app_data);
             if let Some(image) = database
                 .load_settings(default_settings(&music_dir))?
                 .background_image_path
@@ -705,6 +723,7 @@ pub fn run() {
             scan_library,
             install_components,
             queue_download,
+            open_output_folder,
             start_job,
             pause_job,
             cancel_job,

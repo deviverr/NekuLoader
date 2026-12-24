@@ -71,8 +71,11 @@ export function SettingsView({
   async function save() {
     window.clearTimeout(timer.current);
     timer.current = undefined;
+    const sent = latest.current;
     try {
-      onSettings(await api.saveSettings(latest.current));
+      const saved = await api.saveSettings(sent);
+      // Something changed meanwhile: that change's own save reports back.
+      if (latest.current === sent) onSettings(saved);
       return true;
     } catch (error) {
       toast(errorMessage(error), "error");
