@@ -87,7 +87,7 @@ describe("shell", () => {
     await screen.findByLabelText("Music link");
 
     await user.click(screen.getByRole("button", { name: "View" }));
-    await user.click(screen.getByRole("menuitem", { name: /Queue/ }));
+    await user.click(screen.getByRole("menuitem", { name: /^Downloads…/ }));
 
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText("The queue is quiet")).toBeInTheDocument();
@@ -342,7 +342,7 @@ describe("settings", () => {
     render(<App />);
     await screen.findByLabelText("Music link");
     await user.click(screen.getByRole("button", { name: "View" }));
-    await user.click(screen.getByRole("menuitem", { name: /Queue/ }));
+    await user.click(screen.getByRole("menuitem", { name: /^Downloads…/ }));
     await user.keyboard("{ArrowRight}");
     expect(screen.getByRole("tab", { name: /Download/, hidden: true })).toHaveAttribute("aria-selected", "true");
   });

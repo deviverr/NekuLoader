@@ -8,8 +8,16 @@
  * Body copy stays monospace for legibility at small sizes.
  */
 
+/* Pixelify Sans draws the Cyrillic К as Ќ and С much like О. Both come from elsewhere. */
+@font-face {
+  font-family: "Neku Letters";
+  src: local("Cascadia Mono"), local("Consolas"), local("Menlo"), local("DejaVu Sans Mono"),
+    local("Liberation Mono");
+  unicode-range: U+041A, U+0421;
+}
+
 :root {
-  --pixel-font: "Pixelify Sans", var(--mono);
+  --pixel-font: "Neku Letters", "Pixelify Sans", var(--mono);
   --px: 2px;
   /* Notched rectangle: every corner loses one 2px step. */
   --pixel-clip: polygon(
@@ -222,4 +230,10 @@ input[type="range"]::-webkit-slider-thumb {
   border-radius: 0 !important;
   border-width: var(--px) !important;
   clip-path: var(--pixel-clip);
+}
+
+/* The display face lacks several Cyrillic capitals, which makes labels in
+ * capitals hard to read. */
+:root:is(:lang(ru), :lang(uk)) :is(.eyebrow, .button, .tab, .chip, .dot) {
+  text-transform: none;
 }

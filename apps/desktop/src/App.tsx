@@ -143,6 +143,10 @@ export default function App() {
         );
         const settings = currentSettings.current;
         if (previous === job.status || !settings) return;
+        // A stopped or partly failed playlist has saved tracks as well.
+        if (["completed", "paused", "cancelled", "failed"].includes(job.status)) {
+          setLibraryRevision((revision) => revision + 1);
+        }
         if (job.status === "downloading") {
           playSound("started", settings.soundEnabled, settings.soundVolume);
         }
@@ -153,7 +157,6 @@ export default function App() {
             : translate(settings.language, "Ready: {0}", job.title);
           toast(message, job.unavailableTracks ? "info" : "success");
           if (settings.trayNotifications) void api.notifyDownload(message).catch(() => undefined);
-          setLibraryRevision((revision) => revision + 1);
           setHistory((current) => [
             { id: Date.now(), job, createdAt: new Date().toISOString() },
             ...current,

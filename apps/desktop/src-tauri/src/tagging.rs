@@ -39,21 +39,22 @@ pub fn read_tags(path: &Path) -> Option<TrackTags> {
         ..TrackTags::default()
     };
 
-    // `primary_tag` is the format's native tag; fall back to whatever else the
-    // file carries (e.g. an ID3v2 block riding along in a FLAC).
-    let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
-        tags.has_artwork = folder_cover(path).is_some();
-        return Some(tags);
-    };
-
-    // WAV keeps pictures in an ID3v2 chunk beside its primary RIFF INFO tag.
+    // The format's native tag goes first, then whatever else the file carries.
+    // Each field is looked up on its own: a WAV can hold its names in RIFF INFO
+    // and only the picture in ID3v2.
+    let blocks = || tagged.primary_tag().into_iter().chain(tagged.tags());
     tags.has_artwork = tagged.tags().iter().any(|tag| tag.picture_count() > 0)
         || folder_cover(path).is_some();
-    tags.title = non_empty(tag.title().map(|value| value.to_string()));
-    tags.artist = non_empty(tag.artist().map(|value| value.to_string()))
-        .or_else(|| non_empty(tag.get_string(&ItemKey::AlbumArtist).map(str::to_string)));
-    tags.album = non_empty(tag.album().map(|value| value.to_string()));
-    tags.track_number = tag.track();
+    tags.title = blocks().find_map(|tag| non_empty(tag.title().map(|value| value.to_string())));
+    tags.artist = blocks()
+        .find_map(|tag| non_empty(tag.artist().map(|value| value.to_string())))
+        .or_else(|| {
+            blocks().find_map(|tag| {
+                non_empty(tag.get_string(&ItemKey::AlbumArtist).map(str::to_string))
+            })
+        });
+    tags.album = blocks().find_map(|tag| non_empty(tag.album().map(|value| value.to_string())));
+    tags.track_number = blocks().find_map(|tag| tag.track());
 
     Some(tags)
 }

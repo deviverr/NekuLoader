@@ -240,18 +240,10 @@ pub async fn run_job(
 ) {
     let output_dir = PathBuf::from(&job.request.output_dir);
     let work = staging::folder(&output_dir, &job.id);
-    let mut uses_spotdl = false;
-    let result =
-        run_job_inner(&mut job, &work, &database, &app, &app_data, &token, &mut uses_spotdl).await;
+    let result = run_job_inner(&mut job, &work, &database, &app, &app_data, &token).await;
     // A paused job continues from its partial files; anything else is done
-    // with them. Tracks SpotDL finished before a cancel are kept.
+    // with them.
     if !(result.is_err() && *paused.lock().await) {
-        if uses_spotdl
-            && token.is_cancelled()
-            && let Err(error) = staging::promote(&work, &output_dir, true)
-        {
-            log::warn!("{error}");
-        }
         staging::discard(&work);
     }
     // A retry skips what this job already delivered, unless it starts afresh.
@@ -315,7 +307,6 @@ async fn run_job_inner(
     app: &AppHandle,
     app_data: &Path,
     token: &CancellationToken,
-    uses_spotdl: &mut bool,
 ) -> Result<Option<String>, String> {
     // Re-detect at execution time instead of trusting the provider supplied by
     // the webview. This is the routing boundary that guarantees Spotify,
@@ -337,16 +328,19 @@ async fn run_job_inner(
 
     let backend = backend_for_provider(&job.request.provider)?;
     set_stage(job, database, app, JobStatus::Preparing, backend.preparing_stage())?;
+    let output_dir = PathBuf::from(&job.request.output_dir);
     if backend == DownloadBackend::Catalog
         || (backend == DownloadBackend::SpotDl && tools.spotdl.is_none()) {
+        // SpotDL may have been there when this job was started.
+        staging::rescue(work)?;
         return run_catalog_job(job, work, database, app, app_data, token, &tools, &settings).await;
     }
 
     let collection = is_collection(job);
-    let output_dir = PathBuf::from(&job.request.output_dir);
-    *uses_spotdl = backend == DownloadBackend::SpotDl;
-    if *uses_spotdl {
-        staging::prepare_tagged(work)?;
+    let uses_spotdl = backend == DownloadBackend::SpotDl;
+    let spotdl_work = staging::spotdl_folder(work);
+    if uses_spotdl {
+        staging::prepare_tagged(&spotdl_work)?;
     } else {
         staging::prepare(work)?;
     }
@@ -398,24 +392,26 @@ async fn run_job_inner(
         retry_pause(job, database, app, token).await?;
     };
 
-    if backend == DownloadBackend::SpotDl {
-        files = staging::promote(work, &output_dir, !outcome.success)?;
+    if uses_spotdl {
+        files = staging::promote(&spotdl_work, &output_dir, !outcome.success)?;
     }
     remember_output(job, files.first());
-    if outcome.success && outcome.errors == 0 {
+    // SpotDL also ends well when it found nothing, and badly after saving it.
+    let saved = if uses_spotdl { files.len() } else { outcome.produced };
+    let complete = outcome.success && outcome.errors == 0;
+    if uses_spotdl && saved > 0 && (complete || !collection) || !uses_spotdl && complete {
         return Ok(None);
     }
     // A collection with some unavailable entries (removed, region-locked,
     // private) still delivered the rest; report it instead of failing it all.
-    if collection && outcome.produced > 0 {
+    if collection && saved > 0 {
         job.unavailable_tracks = outcome.errors.max(1);
         return Ok(Some(format!(
             "Complete · {} unavailable",
             outcome.errors.max(1)
         )));
     }
-    if backend == DownloadBackend::SpotDl {
-        *uses_spotdl = false;
+    if uses_spotdl {
         set_stage(job, database, app, JobStatus::Preparing, "SpotDL failed; trying public catalog matching")?;
         return run_catalog_job(job, work, database, app, app_data, token, &tools, &settings).await;
     }
@@ -637,11 +633,7 @@ where
                     produced += 1;
                     continue;
                 }
-                if line.starts_with("[ExtractAudio] Destination:")
-                    || line.contains("has already been recorded in the archive")
-                    || line.contains("has already been downloaded")
-                    || line.contains("Downloaded \"")
-                {
+                if line.contains("has already been recorded in the archive") {
                     produced += 1;
                 }
                 if line.starts_with("ERROR:") {
@@ -771,7 +763,7 @@ async fn run_catalog_job(
     let mut last_failure = String::new();
     let name_limit = name_limit(&folder);
     // Two different tracks of one list may carry the same name.
-    let mut used = HashSet::new();
+    let mut used = HashSet::<String>::new();
 
     for (index, track) in catalog.tracks.iter().enumerate() {
         if token.is_cancelled() {
@@ -788,8 +780,10 @@ async fn run_catalog_job(
         job.stage = format!("Track {} of {total}: {}", index + 1, track.title);
         job.progress = index as f64 / total as f64 * 100.0;
         set_stage(job, database, app, JobStatus::Downloading, &job.stage.clone())?;
-        if !used.contains(&target) && target.is_file() && has_length(&target, track.duration_seconds) {
-            used.insert(target.clone());
+        // Windows and macOS do not tell "Intro" from "INTRO".
+        let key = base.to_lowercase();
+        if !used.contains(&key) && target.is_file() && has_length(&target, track.duration_seconds) {
+            used.insert(key);
             remember_output(job, Some(&target));
             continue;
         }
@@ -920,7 +914,7 @@ async fn run_catalog_job(
         }
         let placed = staging::deliver(&report.file, &target, collection, report.url().as_deref())?;
         remember_output(job, Some(&placed));
-        used.insert(target);
+        used.insert(key);
     }
 
     if missing.len() == total {
@@ -1003,7 +997,18 @@ fn sanitize_file_name(raw: &str, limit: usize) -> String {
             c => c,
         })
         .collect();
-    let shortened: String = cleaned.trim().chars().take(limit).collect();
+    // Elsewhere a name may have 255 bytes, not characters.
+    let mut bytes = if cfg!(windows) { usize::MAX } else { 230 };
+    let shortened: String = cleaned
+        .trim()
+        .chars()
+        .take(limit)
+        .take_while(|c| {
+            let fits = c.len_utf8() <= bytes;
+            bytes = bytes.saturating_sub(c.len_utf8());
+            fits
+        })
+        .collect();
     // Trim after shortening: Windows drops a trailing dot or space silently.
     let mut name = shortened.trim_end_matches(['.', ' ']).to_string();
     if name.is_empty() {
@@ -1291,7 +1296,9 @@ fn build_spotdl_command(
     })?;
 
     let mut command = Command::new(spotdl);
-    command.args(spotdl_args(job, work, ffmpeg)?);
+    // SpotDL cleans up every part of a full path and would save `.nekuloader`
+    // as `nekuloader`, so it gets the folder as the place to run in.
+    command.current_dir(staging::spotdl_folder(work)).args(spotdl_args(job, ffmpeg)?);
     // SpotDL understands an explicit cookie file only, not a browser jar.
     if settings.cookie_mode == "file"
         && let Some(path) = settings.cookie_file.as_deref().filter(|v| !v.trim().is_empty())
@@ -1301,7 +1308,7 @@ fn build_spotdl_command(
     Ok(command)
 }
 
-fn spotdl_args(job: &DownloadJob, work: &Path, ffmpeg: &Path) -> Result<Vec<OsString>, String> {
+fn spotdl_args(job: &DownloadJob, ffmpeg: &Path) -> Result<Vec<OsString>, String> {
     let format = spotdl_format(&job.request.format)?;
     let bitrate = spotdl_bitrate(format, &job.request.quality)?;
     let template = if is_collection(job) {
@@ -1313,8 +1320,6 @@ fn spotdl_args(job: &DownloadJob, work: &Path, ffmpeg: &Path) -> Result<Vec<OsSt
     } else {
         "{title}.{output-ext}"
     };
-    let output_template = work.join(template);
-
     let mut args = vec![
         OsString::from("download"),
         // SpotDL's parser requires the positional query immediately after the
@@ -1330,7 +1335,7 @@ fn spotdl_args(job: &DownloadJob, work: &Path, ffmpeg: &Path) -> Result<Vec<OsSt
         OsString::from("--yt-dlp-args"),
         OsString::from("--ignore-config --no-plugin-dirs --no-exec --no-update"),
         OsString::from("--output"),
-        output_template.into_os_string(),
+        OsString::from(template),
         OsString::from("--overwrite"),
         OsString::from("skip"),
         OsString::from("--simple-tui"),
@@ -1764,7 +1769,7 @@ mod tests {
         job.request.quality = "320".into();
         let ffmpeg = Path::new("/opt/Neku Tools/ffmpeg");
 
-        let args = spotdl_args(&job, Path::new("/tmp/Neku music;safe/.nekuloader/x"), ffmpeg).unwrap();
+        let args = spotdl_args(&job, ffmpeg).unwrap();
         let args: Vec<String> = args
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -1783,8 +1788,8 @@ mod tests {
             Some("--ignore-config --no-plugin-dirs --no-exec --no-update")
         );
         assert_eq!(
-            argument_value(&args, "--output").map(|value| value.replace('\\', "/")),
-            Some("/tmp/Neku music;safe/.nekuloader/x/{list-name}/{list-position} - {title}.{output-ext}".into())
+            argument_value(&args, "--output"),
+            Some("{list-name}/{list-position} - {title}.{output-ext}")
         );
         assert!(!args.iter().any(|argument| argument == "--audio-format"));
     }
@@ -1793,7 +1798,7 @@ mod tests {
     fn rejects_alac_before_constructing_a_spotify_command() {
         let mut job = sample_spotify_job();
         job.request.format = "alac".into();
-        let error = spotdl_args(&job, Path::new("/work"), Path::new("/tools/ffmpeg")).unwrap_err();
+        let error = spotdl_args(&job, Path::new("/tools/ffmpeg")).unwrap_err();
         assert!(error.contains("ALAC"));
     }
 

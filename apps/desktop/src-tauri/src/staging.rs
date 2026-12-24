@@ -58,14 +58,34 @@ pub fn prepare_tagged(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// SpotDL works in a folder of its own, because its finished tracks have their
+/// final names and stay here until the run ends.
+pub fn spotdl_folder(work: &Path) -> PathBuf {
+    work.join("spotdl")
+}
+
+/// Brings tracks that SpotDL finished in an earlier run to the music folder.
+pub fn rescue(work: &Path) -> Result<(), String> {
+    // `<output>/.nekuloader/<job>`
+    let Some(output_dir) = work.parent().and_then(Path::parent) else {
+        return Ok(());
+    };
+    promote(&spotdl_folder(work), output_dir, true).map(|_| ())
+}
+
 /// Empties the folder after a failed attempt.
 pub fn clear(folder: &Path) {
     let _ = fs::remove_dir_all(folder);
     let _ = fs::create_dir_all(folder);
 }
 
-/// Removes the job's folder, and the shared parent once no job uses it.
+/// Removes the job's folder, and the shared parent once no job uses it. Tracks
+/// that SpotDL finished are saved first, and stay here if that fails.
 pub fn discard(folder: &Path) {
+    if let Err(error) = rescue(folder) {
+        log::warn!("{error}");
+        return;
+    }
     // A helper that was just stopped may hold a file for a moment longer.
     for _ in 0..5 {
         if fs::remove_dir_all(folder).is_ok() || !folder.exists() {
@@ -84,6 +104,7 @@ pub fn discard(folder: &Path) {
 /// and they may be incomplete.
 pub fn promote(folder: &Path, output_dir: &Path, tagged_only: bool) -> Result<Vec<PathBuf>, String> {
     let mut moved = Vec::new();
+    let mut failure = None;
     for file in files_below(folder) {
         let Ok(relative) = file.strip_prefix(folder) else {
             continue;
@@ -91,9 +112,16 @@ pub fn promote(folder: &Path, output_dir: &Path, tagged_only: bool) -> Result<Ve
         if !is_audio(&file) || is_intermediate(&file) || (tagged_only && !is_tagged(&file)) {
             continue;
         }
-        moved.push(place(&file, &output_dir.join(relative), None)?);
+        // One stubborn file must not hold up the rest.
+        match place(&file, &output_dir.join(relative), None) {
+            Ok(path) => moved.push(path),
+            Err(error) => failure = Some(error),
+        }
     }
-    Ok(moved)
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(moved),
+    }
 }
 
 /// Moves one finished track to `target` and returns where it ended up. An
@@ -377,6 +405,44 @@ mod tests {
         assert_eq!(place(&new, &target, None).unwrap(), music.join("Intro (3).wav"));
         assert_eq!(fs::read(&target).unwrap(), original);
         assert_eq!(fs::read_dir(&music).unwrap().count(), 4);
+        fs::remove_dir_all(music).unwrap();
+    }
+
+    #[test]
+    fn removing_a_job_saves_what_spotdl_finished() {
+        let music = music_folder();
+        let work = folder(&music, "job5");
+        let spotdl = spotdl_folder(&work);
+        prepare_tagged(&spotdl).unwrap();
+        wav(&spotdl.join("done.wav"), 1, Some("https://youtu.be/done"));
+        fs::write(spotdl.join("half.mp3"), b"x").unwrap();
+        // Tagged as well, but under a working name.
+        wav(&work.join("0-abc.wav"), 1, Some("https://youtu.be/abc"));
+        discard(&work);
+        let left: Vec<_> = fs::read_dir(&music).unwrap().flatten().map(|entry| entry.file_name()).collect();
+        assert_eq!(left, ["done.wav"]);
+        fs::remove_dir_all(music).unwrap();
+    }
+
+    #[test]
+    fn a_wav_keeps_its_names_when_it_gets_a_cover() {
+        use lofty::{
+            config::WriteOptions,
+            tag::{Accessor, Tag, TagExt, TagType},
+        };
+        let music = music_folder();
+        let song = music.join("Song.wav");
+        wav(&song, 1, None);
+        // The way FFmpeg tags a WAV.
+        let mut info = Tag::new(TagType::RiffInfo);
+        info.set_title("Песня".into());
+        info.set_artist("Neku".into());
+        info.save_to_path(&song, WriteOptions::default()).unwrap();
+        crate::tagging::embed_cover(&song, b"jpeg".to_vec()).unwrap();
+        let tags = crate::tagging::read_tags(&song).unwrap();
+        assert_eq!(tags.title.as_deref(), Some("Песня"));
+        assert_eq!(tags.artist.as_deref(), Some("Neku"));
+        assert!(tags.has_artwork);
         fs::remove_dir_all(music).unwrap();
     }
 
