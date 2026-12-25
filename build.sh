@@ -10,6 +10,12 @@ JAR_FILE="$BUILD_DIR/NekuLoader-3.1.0.jar"
 MANIFEST_FILE="$BUILD_DIR/MANIFEST.MF"
 LIB_DIR="lib"
 
+# Java on Windows (Git Bash) separates class path entries with a semicolon.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) SEP=";" ;;
+  *) SEP=":" ;;
+esac
+
 FLATLAF_VERSION="3.7.2"
 JSON_VERSION="20260522"
 JLAYER_VERSION="1.0.1"
@@ -42,7 +48,7 @@ find "$LIB_DIR" -name 'flatlaf-*.jar' ! -name "flatlaf-$FLATLAF_VERSION.jar" -de
 find "$LIB_DIR" -name 'json-*.jar' ! -name "json-$JSON_VERSION.jar" -delete
 find "$LIB_DIR" -name 'jlayer-*.jar' ! -name "jlayer-$JLAYER_VERSION.jar" -delete
 
-COMPILE_CP="$LIB_DIR/flatlaf-$FLATLAF_VERSION.jar:$LIB_DIR/json-$JSON_VERSION.jar:$LIB_DIR/jlayer-$JLAYER_VERSION.jar"
+COMPILE_CP="$LIB_DIR/flatlaf-$FLATLAF_VERSION.jar$SEP$LIB_DIR/json-$JSON_VERSION.jar$SEP$LIB_DIR/jlayer-$JLAYER_VERSION.jar"
 
 find src/main/java -type f -name '*.java' ! -name '._*' -print0 \
   | xargs -0 javac -encoding UTF-8 -cp "$COMPILE_CP" -d "$CLASSES_DIR"

@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-No project license has been selected for NekuLoader. These notices describe third-party components only and do not grant a license to the NekuLoader source or original assets.
+NekuLoader is distributed as free proprietary software under `LICENSE.txt`. These notices describe third-party components; their licenses govern those components independently.
 
 ## NekuLoader 3.1 legacy Java edition
 
@@ -34,4 +34,4 @@ The managed component action downloads tools into the user's application-data di
 
 Runtime downloads are integrity-checked against SHA-256 data published in GitHub release metadata and health-checked before promotion. These checks do not establish redistribution rights. A distributor must preserve the upstream notices, source-offer obligations, and other terms applicable to the exact helper binaries it ships or causes the application to download.
 
-Component checksum verification is an integrity mechanism; it does not replace third-party license compliance, Apple notarization, Windows code signing, or a project license. The current 3.2 alpha release workflow intentionally uses no project signing credentials.
+Component checksum verification is an integrity mechanism; it does not replace third-party license compliance, Apple notarization, Windows code signing, or a project license. Windows installers are not signed.

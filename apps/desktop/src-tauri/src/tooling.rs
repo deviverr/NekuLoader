@@ -3,7 +3,6 @@ use std::{
     fs::OpenOptions,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
 };
 
 use reqwest::{Client, Response, redirect::Policy};
@@ -13,12 +12,15 @@ use tokio::{
     fs as async_fs,
     io::AsyncWriteExt,
     process::Command,
-    time::{Duration, timeout},
+    time::Duration,
 };
 use url::Url;
 use uuid::Uuid;
 
-use crate::models::ToolInfo;
+use crate::{
+    models::{ToolInfo, ToolProgress},
+    process::{self, RunError},
+};
 
 const GITHUB_API: &str = "https://api.github.com";
 const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -71,14 +73,46 @@ enum FfmpegPackage {
     },
 }
 
+/// Startup variant of [`inspect`]: reports what is present without running
+/// anything, so the window does not wait on slow `--version` calls (SpotDL
+/// alone takes ~10 s). Settings → Components runs the full check.
+pub fn inspect_quick(app_data: &Path) -> Vec<ToolInfo> {
+    let tools = discover(app_data);
+    let entry = |name: &str, required: bool, path: Option<&Path>| ToolInfo {
+        name: name.into(),
+        required,
+        installed: path.is_some(),
+        path: path.map(|value| value.to_string_lossy().into_owned()),
+        version: None,
+        status: match (path.is_some(), required) {
+            (true, _) => "Found".into(),
+            (false, true) => "Required component is missing".into(),
+            (false, false) => "Optional component is not installed".into(),
+        },
+    };
+    vec![
+        entry("yt-dlp", true, tools.yt_dlp.as_deref()),
+        entry("FFmpeg", true, tools.ffmpeg.as_deref()),
+        entry("FFprobe", false, tools.ffprobe.as_deref()),
+        entry("SpotDL", false, tools.spotdl.as_deref()),
+        entry(
+            "JavaScript runtime",
+            false,
+            tools.js_runtime.as_ref().map(|(_, path)| path.as_path()),
+        ),
+    ]
+}
+
 pub async fn inspect(app_data: &Path) -> Vec<ToolInfo> {
     let tools = discover(app_data);
     let mut result = Vec::new();
-    result.push(tool_info("yt-dlp", true, tools.yt_dlp.as_deref(), "--version").await);
-    result.push(tool_info("FFmpeg", true, tools.ffmpeg.as_deref(), "-version").await);
-    result.push(tool_info("FFprobe", false, tools.ffprobe.as_deref(), "-version").await);
-
-    let mut spotdl = tool_info("SpotDL", false, tools.spotdl.as_deref(), "--version").await;
+    let (yt_dlp, ffmpeg, ffprobe, mut spotdl) = tokio::join!(
+        tool_info("yt-dlp", true, tools.yt_dlp.as_deref(), "--version"),
+        tool_info("FFmpeg", true, tools.ffmpeg.as_deref(), "-version"),
+        tool_info("FFprobe", false, tools.ffprobe.as_deref(), "-version"),
+        tool_info("SpotDL", false, tools.spotdl.as_deref(), "--version"),
+    );
+    result.extend([yt_dlp, ffmpeg, ffprobe]);
     if !spotdl.installed && spotdl_asset_suffix_for(env::consts::OS, env::consts::ARCH).is_none() {
         spotdl.status = format!(
             "Optional component; managed SpotDL is not published for {}/{} (manual installs are detected)",
@@ -90,29 +124,40 @@ pub async fn inspect(app_data: &Path) -> Vec<ToolInfo> {
 
     match tools.js_runtime {
         Some((name, path)) => {
-            let mut info = tool_info(&name, true, Some(&path), "--version").await;
+            let mut info = tool_info(&name, false, Some(&path), "--version").await;
             info.name = "JavaScript runtime".into();
             result.push(info);
         }
         None => result.push(ToolInfo {
             name: "JavaScript runtime".into(),
-            required: true,
+            required: false,
             installed: false,
             path: None,
             version: None,
-            status: "Deno or Node is required for reliable YouTube extraction".into(),
+            status: "Deno or Node is recommended for reliable YouTube extraction".into(),
         }),
     }
     result
 }
 
-pub async fn install_or_update(app_data: &Path) -> Result<Vec<ToolInfo>, String> {
+/// Downloads over HTTPS and tells the interface how far each file is.
+struct Fetcher<'a> {
+    client: Client,
+    report: &'a (dyn Fn(ToolProgress) + Send + Sync),
+}
+
+pub async fn install_or_update(
+    app_data: &Path,
+    report: &(dyn Fn(ToolProgress) + Send + Sync),
+) -> Result<Vec<ToolInfo>, String> {
     let bin_dir = app_data.join("tools").join("bin");
     let staging_dir = app_data.join("tools").join("staging");
     fs::create_dir_all(&bin_dir).map_err(|error| error.to_string())?;
+    // Left over when an earlier installation was cut short.
+    let _ = fs::remove_dir_all(&staging_dir);
     fs::create_dir_all(&staging_dir).map_err(|error| error.to_string())?;
 
-    let client = download_client()?;
+    let client = Fetcher { client: download_client()?, report };
 
     let yt_asset = yt_dlp_asset_name(env::consts::OS, env::consts::ARCH)?;
     install_release_executable(
@@ -126,7 +171,7 @@ pub async fn install_or_update(app_data: &Path) -> Result<Vec<ToolInfo>, String>
     )
     .await?;
 
-    install_deno(&client, &staging_dir, &bin_dir).await?;
+    let runtime_warning = install_deno(&client, &staging_dir, &bin_dir).await.err();
     if !has_healthy_external_ffmpeg_pair(app_data).await {
         install_ffmpeg(&client, &staging_dir, &bin_dir).await?;
     }
@@ -138,6 +183,11 @@ pub async fn install_or_update(app_data: &Path) -> Result<Vec<ToolInfo>, String>
     };
 
     let mut status = inspect(app_data).await;
+    if let Some(error) = runtime_warning
+        && let Some(tool) = status.iter_mut().find(|tool| tool.name == "JavaScript runtime")
+    {
+        tool.status = format!("Recommended runtime update was skipped: {error}");
+    }
     if let Some(error) = spotdl_warning
         && let Some(tool) = status.iter_mut().find(|tool| tool.name == "SpotDL")
     {
@@ -176,7 +226,7 @@ pub fn discover(app_data: &Path) -> Toolchain {
     }
 }
 
-fn find_executable(name: &str, override_name: &str, app_data: &Path) -> Option<PathBuf> {
+pub(crate) fn find_executable(name: &str, override_name: &str, app_data: &Path) -> Option<PathBuf> {
     if let Some(path) = env::var_os(override_name)
         .map(PathBuf::from)
         .filter(|path| runnable(path))
@@ -258,14 +308,15 @@ fn download_client() -> Result<Client, String> {
         .user_agent(USER_AGENT)
         .https_only(true)
         .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(15 * 60))
+        // A slow connection may take as long as it needs; a dead one may not.
+        .read_timeout(Duration::from_secs(60))
         .redirect(Policy::limited(8))
         .build()
         .map_err(|error| format!("Could not initialize the secure download client: {error}"))
 }
 
 async fn install_release_executable(
-    client: &Client,
+    client: &Fetcher<'_>,
     repository: &str,
     asset_name: &str,
     maximum_bytes: u64,
@@ -288,7 +339,7 @@ async fn install_release_executable(
 }
 
 async fn stage_and_promote_executable(
-    client: &Client,
+    client: &Fetcher<'_>,
     repository: &str,
     asset: &GithubAsset,
     maximum_bytes: u64,
@@ -310,7 +361,7 @@ async fn stage_and_promote_executable(
     result
 }
 
-async fn install_deno(client: &Client, staging_dir: &Path, bin_dir: &Path) -> Result<(), String> {
+async fn install_deno(client: &Fetcher<'_>, staging_dir: &Path, bin_dir: &Path) -> Result<(), String> {
     let archive_name = deno_asset_name(env::consts::OS, env::consts::ARCH)?;
     let release = latest_release(client, "denoland/deno").await?;
     let asset = release_asset(&release, archive_name)?;
@@ -357,7 +408,7 @@ async fn install_deno(client: &Client, staging_dir: &Path, bin_dir: &Path) -> Re
     result
 }
 
-async fn install_ffmpeg(client: &Client, staging_dir: &Path, bin_dir: &Path) -> Result<(), String> {
+async fn install_ffmpeg(client: &Fetcher<'_>, staging_dir: &Path, bin_dir: &Path) -> Result<(), String> {
     let package = ffmpeg_package_for(env::consts::OS, env::consts::ARCH)?;
     match package {
         FfmpegPackage::RawPair {
@@ -413,7 +464,7 @@ async fn install_ffmpeg(client: &Client, staging_dir: &Path, bin_dir: &Path) -> 
 }
 
 async fn install_ffmpeg_archive(
-    client: &Client,
+    client: &Fetcher<'_>,
     package: FfmpegPackage,
     repository: &str,
     asset_name: &str,
@@ -485,7 +536,7 @@ async fn install_ffmpeg_archive(
     result
 }
 
-async fn install_spotdl(client: &Client, staging_dir: &Path, bin_dir: &Path) -> Result<(), String> {
+async fn install_spotdl(client: &Fetcher<'_>, staging_dir: &Path, bin_dir: &Path) -> Result<(), String> {
     let suffix = spotdl_asset_suffix_for(env::consts::OS, env::consts::ARCH)
         .ok_or_else(|| "Managed SpotDL is unavailable for this architecture".to_string())?;
     let repository = "spotDL/spotify-downloader";
@@ -503,9 +554,10 @@ async fn install_spotdl(client: &Client, staging_dir: &Path, bin_dir: &Path) -> 
     .await
 }
 
-async fn latest_release(client: &Client, repository: &str) -> Result<GithubRelease, String> {
+async fn latest_release(client: &Fetcher<'_>, repository: &str) -> Result<GithubRelease, String> {
     let url = format!("{GITHUB_API}/repos/{repository}/releases/latest");
     let response = client
+        .client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
@@ -554,7 +606,7 @@ fn release_asset_with_suffix<'a>(
 }
 
 async fn download_asset(
-    client: &Client,
+    client: &Fetcher<'_>,
     repository: &str,
     asset: &GithubAsset,
     maximum_bytes: u64,
@@ -571,6 +623,7 @@ async fn download_asset(
 
     let result = async {
         let mut response = client
+            .client
             .get(&asset.browser_download_url)
             .send()
             .await
@@ -597,6 +650,13 @@ async fn download_asset(
             .map_err(|error| format!("Could not create the staged {}: {error}", asset.name))?;
         let mut hasher = Sha256::new();
         let mut downloaded = 0_u64;
+        let mut reported = std::time::Instant::now();
+        let progress = |downloaded| ToolProgress {
+            file: asset.name.clone(),
+            downloaded,
+            total: asset.size,
+        };
+        (client.report)(progress(0));
         while let Some(chunk) = response
             .chunk()
             .await
@@ -613,6 +673,10 @@ async fn download_asset(
                 .write_all(&chunk)
                 .await
                 .map_err(|error| format!("Could not stage {}: {error}", asset.name))?;
+            if reported.elapsed() >= Duration::from_millis(250) || downloaded == asset.size {
+                (client.report)(progress(downloaded));
+                reported = std::time::Instant::now();
+            }
         }
         output
             .flush()
@@ -717,7 +781,10 @@ fn extract_zip_executables(archive_path: &Path, outputs: &[(&str, &Path)]) -> Re
         if entry.is_dir() {
             continue;
         }
-        let Some(name) = Path::new(entry.name())
+        let entry_name = entry
+            .name()
+            .map_err(|error| format!("Archive has an unreadable file name: {error}"))?;
+        let Some(name) = Path::new(entry_name.as_ref())
             .file_name()
             .and_then(|name| name.to_str())
         else {
@@ -972,21 +1039,21 @@ fn make_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// SpotDL ships as a one-file bundle that unpacks itself on every start, which
+/// takes about 10 s, and antivirus software scans a new program first. A shorter
+/// limit reports healthy tools as broken.
+const HEALTH_CHECK_LIMIT: Duration = Duration::from_secs(90);
+
 async fn verify_executable(path: &Path, version_arg: &str) -> Result<(), String> {
-    let mut command = Command::new(path);
-    command
-        .arg(version_arg)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    match timeout(Duration::from_secs(20), command.output()).await {
-        Ok(Ok(output)) if output.status.success() => Ok(()),
-        Ok(Ok(output)) => Err(format!(
+    match process::output(Command::new(path).arg(version_arg), HEALTH_CHECK_LIMIT).await {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(format!(
             "{} failed its health check with status {}",
             path.display(),
             output.status
         )),
-        Ok(Err(error)) => Err(format!("Could not start {}: {error}", path.display())),
-        Err(_) => Err(format!(
+        Err(RunError::Start(error)) => Err(format!("Could not start {}: {error}", path.display())),
+        Err(RunError::TimedOut) => Err(format!(
             "{} timed out during its health check",
             path.display()
         )),
@@ -1010,14 +1077,8 @@ async fn tool_info(name: &str, required: bool, path: Option<&Path>, version_arg:
         };
     };
 
-    let mut command = Command::new(path);
-    command
-        .arg(version_arg)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let output = timeout(Duration::from_secs(10), command.output()).await;
-    match output {
-        Ok(Ok(output)) if output.status.success() => {
+    match process::output(Command::new(path).arg(version_arg), HEALTH_CHECK_LIMIT).await {
+        Ok(output) if output.status.success() => {
             let text = if output.stdout.is_empty() {
                 &output.stderr
             } else {
@@ -1238,7 +1299,7 @@ mod tests {
     #[ignore = "downloads and executes the current upstream toolchain"]
     async fn installs_and_health_checks_the_current_toolchain() {
         let directory = TestDirectory::new();
-        let status = install_or_update(&directory.0)
+        let status = install_or_update(&directory.0, &|_| {})
             .await
             .expect("install the managed toolchain");
         for tool in &status {
@@ -1257,5 +1318,19 @@ mod tests {
                 .all(|tool| tool.installed),
             "required tool status: {status:#?}"
         );
+    }
+
+    /// Runs the real installer against `NEKULOADER_TEST_APP_DATA`. Network.
+    #[tokio::test]
+    #[ignore = "network; installs real components"]
+    async fn installs_components_into_app_data() {
+        let Some(dir) = std::env::var_os("NEKULOADER_TEST_APP_DATA") else {
+            return;
+        };
+        let tools = install_or_update(Path::new(&dir), &|step| println!("{step:?}")).await.unwrap();
+        for tool in &tools {
+            println!("{} installed={} {:?} {}", tool.name, tool.installed, tool.version, tool.status);
+        }
+        assert!(tools.iter().filter(|tool| tool.required).all(|tool| tool.installed));
     }
 }
