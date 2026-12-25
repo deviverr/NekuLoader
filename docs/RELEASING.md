@@ -8,7 +8,7 @@ NekuLoader 3.2 is in beta. A version is called stable only when every published 
 
 | Runner | Bundles |
 | --- | --- |
-| macOS 14 (Apple silicon) | `.app` and `.dmg` |
+| macOS 15 (Apple silicon) | `.app` and `.dmg` |
 | macOS 15 Intel | `.app` and `.dmg` |
 | Ubuntu 22.04 | `.deb` and `.rpm` |
 | Windows 2022 | NSIS installer from `apps/desktop/installer` |

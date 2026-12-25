@@ -1312,7 +1312,10 @@ fn spotdl_args(job: &DownloadJob, ffmpeg: &Path) -> Result<Vec<OsString>, String
     let format = spotdl_format(&job.request.format)?;
     let bitrate = spotdl_bitrate(format, &job.request.quality)?;
     let template = if is_collection(job) {
-        if job.request.track_numbers {
+        if job.request.track_numbers && job.request.media_kind == MediaKind::Album {
+            // SpotDL leaves the list position of album tracks empty.
+            "{list-name}/{track-number} - {title}.{output-ext}"
+        } else if job.request.track_numbers {
             "{list-name}/{list-position} - {title}.{output-ext}"
         } else {
             "{list-name}/{title}.{output-ext}"
@@ -1791,6 +1794,9 @@ mod tests {
             argument_value(&args, "--output"),
             Some("{list-name}/{list-position} - {title}.{output-ext}")
         );
+        job.request.media_kind = MediaKind::Album;
+        let args = spotdl_args(&job, ffmpeg).unwrap();
+        assert!(args.contains(&OsString::from("{list-name}/{track-number} - {title}.{output-ext}")));
         assert!(!args.iter().any(|argument| argument == "--audio-format"));
     }
 

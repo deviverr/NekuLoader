@@ -37,7 +37,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             bundles: --bundles app,dmg
           - os: macos-15-intel
             bundles: --bundles app,dmg
